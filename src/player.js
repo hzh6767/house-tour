@@ -41,7 +41,7 @@ export class Player {
     this.joy = { x: 0, y: 0 }
     this.runHeld = false
     this.running = false
-    this.enabled = false
+    this._enabled = false
 
     this.onGroundFail = null
     this.spawn = this.position.clone()
@@ -62,14 +62,34 @@ export class Player {
 
   /* ───────────── 输入 ───────────── */
 
+  get enabled() {
+    return this._enabled
+  }
+
+  set enabled(value) {
+    this._enabled = !!value
+    if (!this._enabled) this.resetInput()
+  }
+
+  resetInput() {
+    this.keys.clear()
+    this.runHeld = false
+    this.look.dx = this.look.dy = 0
+    this.joy.x = this.joy.y = 0
+    this._touchLook.clear()
+    this._dragging = false
+    this.velocity.set(0, 0, 0)
+  }
+
   _bind() {
     this._onKeyDown = (e) => {
+      if (!this.enabled || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
+      const t = e.target
+      if (t?.isContentEditable || t?.closest?.('input, textarea, select, button, a[href], [role="button"]')) return
       if (e.repeat) {
         if (e.code === 'Space' || e.code === 'KeyQ' || e.code === 'KeyE') e.preventDefault()
         return
       }
-      const t = e.target
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
       this.keys.add(e.code)
       if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') this.runHeld = true
       if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault()
@@ -79,10 +99,7 @@ export class Player {
       this.keys.delete(e.code)
       if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') this.runHeld = false
     }
-    this._onBlur = () => {
-      this.keys.clear()
-      this.runHeld = false
-    }
+    this._onBlur = () => this.resetInput()
     window.addEventListener('keydown', this._onKeyDown)
     window.addEventListener('keyup', this._onKeyUp)
     window.addEventListener('blur', this._onBlur)
@@ -90,13 +107,14 @@ export class Player {
     // 鼠标：点画布锁指针，移动时转向
     // 上一次交互是不是手指。触摸设备上点画布不该去锁指针。
     this._lastPointerWasTouch = false
-    window.addEventListener('pointerdown', (e) => {
+    this._onPointerDown = (e) => {
       this._lastPointerWasTouch = e.pointerType === 'touch'
-    }, { capture: true })
+    }
+    window.addEventListener('pointerdown', this._onPointerDown, { capture: true })
 
     this._onMouseDownDrag = (e) => {
       // 没锁指针时保持按住拖动也能转头（旧代码读了 _dragging，但从来没人写它）
-      if (e.button === 0 && !document.pointerLockElement) this._dragging = true
+      if (this.enabled && e.target === this.camera.userData.domElement && e.button === 0 && !document.pointerLockElement) this._dragging = true
     }
     this._onMouseUpDrag = () => { this._dragging = false }
     window.addEventListener('mousedown', this._onMouseDownDrag)
@@ -127,7 +145,7 @@ export class Player {
       for (const t of e.changedTouches) {
         // 只在右半边、且不落在摇杆/按钮上时接管
         const el = e.target
-        if (el && el.closest && el.closest('#joystick, button, input, .sheet')) continue
+        if (el && el.closest && el.closest('#joystick, #minimap-wrap, button, input, select, .sheet')) continue
         if (t.clientX < window.innerWidth * 0.42 && isTouch()) continue
         this._touchLook.set(t.identifier, { x: t.clientX, y: t.clientY })
       }
@@ -137,7 +155,7 @@ export class Player {
       for (const t of e.changedTouches) {
         const p = this._touchLook.get(t.identifier)
         if (!p) continue
-        const k = 0.32 * this.sensitivity
+        const k = 0.32 // 与鼠标一样，在 update 中统一应用灵敏度
         this.look.dx += (t.clientX - p.x) * k
         this.look.dy += (t.clientY - p.y) * k
         p.x = t.clientX
@@ -160,7 +178,7 @@ export class Player {
     if (this._lastPointerWasTouch) return
     const el = this.camera.userData.domElement || document.body
     try {
-      el.requestPointerLock?.()
+      el.requestPointerLock?.()?.catch?.(() => {})
     } catch {
       /* 用户手势之外调用会失败，忽略 */
     }
@@ -176,20 +194,22 @@ export class Player {
 
   /* ───────────── 状态 ───────────── */
 
-  placeAt(point, yaw = 0) {
+  placeAt(point, yaw = 0, rememberSpawn = true) {
     this.position.copy(point)
+    this.velocity.set(0, 0, 0)
+    this.grounded = false
+    this._coyote = 0
     this.vy = 0
     this.yaw = yaw
     this.pitch = 0
-    this.spawn.copy(point)
-    this.spawnYaw = yaw
+    if (rememberSpawn) {
+      this.spawn.copy(point)
+      this.spawnYaw = yaw
+    }
   }
 
   respawn() {
-    this.position.copy(this.spawn)
-    this.vy = 0
-    this.yaw = this.spawnYaw
-    this.pitch = 0
+    this.placeAt(this.spawn, this.spawnYaw, false)
   }
 
   get eyeY() {
@@ -313,22 +333,12 @@ export class Player {
       this.grounded = false
     }
 
-    // 头顶碰撞：上升时别穿过低矮的天花板
-    if (this.vy > 0.001 && col && !col.empty && typeof col.ceilingAt === 'function') {
-      const headY = this.position.y + this.height
-      const ceil = col.ceilingAt(this.position.x, this.position.z, headY, 1.2)
-      if (ceil !== null && ceil <= headY + 0.001) {
-        this.position.y = Math.max(this.position.y, ceil - this.height - 0.01)
-        this.vy = 0
-      }
-    }
-
     if (groundY !== null && this.vy <= 0.001) {
       // 站在地上（含上台阶：地面比脚底高一点也直接吸上去）
       const dy = groundY - this.position.y
       // 只有落差在一个台阶之内才吸附。旧代码写的是「dy 下降或者本来就站着就吸附」，
       // 于是 groundAt 一路查到 3 米以下的楼板，人走下高台会被瞬间按到地面（看着像瞬移）。
-      if (dy <= this.stepUp + 0.02 && dy >= -(this.stepUp + 0.02)) {
+      if (dy <= this.stepUp + 0.02 && dy >= -(this.grounded ? this.stepUp + 0.02 : 0.001)) {
         this.position.y = groundY
         this.vy = 0
         this.grounded = true
@@ -345,7 +355,20 @@ export class Player {
         this.vy = this.jumpSpeed
         this._coyote = 0
       }
-      this.position.y += this.vy * dt
+      // 检查这一整帧的头部位移，而不是仅在头顶与天花板已经贴合时才响应。
+      const dy = this.vy * dt
+      if (dy > 0 && col && !col.empty) {
+        const head = this.position.y + this.height
+        const ceiling = col.ceilingAt(this.position.x, this.position.z, head - 0.001, dy + 0.002)
+        if (ceiling !== null) {
+          this.position.y += Math.max(0, ceiling - head - 0.001)
+          this.vy = 0
+        } else this.position.y += dy
+      } else if (groundY !== null && this.position.y + dy <= groundY) {
+        this.position.y = groundY
+        this.vy = 0
+        this.grounded = true
+      } else this.position.y += dy
     } else {
       if (wantUp) {
         this.vy = this.jumpSpeed
@@ -409,6 +432,10 @@ export class Player {
     window.removeEventListener('keydown', this._onKeyDown)
     window.removeEventListener('keyup', this._onKeyUp)
     window.removeEventListener('blur', this._onBlur)
+    window.removeEventListener('pointerdown', this._onPointerDown, true)
+    window.removeEventListener('mousedown', this._onMouseDownDrag)
+    window.removeEventListener('mouseup', this._onMouseUpDrag)
+    window.removeEventListener('blur', this._onMouseUpDrag)
     document.removeEventListener('mousemove', this._onMouseMove)
     document.removeEventListener('pointerlockchange', this._onPlChange)
     document.removeEventListener('touchstart', this._onTouchStart)

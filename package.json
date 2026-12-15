@@ -8,7 +8,10 @@
     "start": "node serve.js",
     "vendor": "node scripts/vendor.js",
     "postinstall": "node scripts/vendor.js",
-    "test": "node scripts/make-test-assets.mjs && node scripts/e2e.mjs"
+    "test": "npm run test:unit && node scripts/e2e.mjs",
+    "test:unit": "node --test scripts/*.test.mjs",
+    "build:pages": "node scripts/pages.mjs",
+    "test:pages": "node scripts/e2e.mjs --pages"
   },
   "dependencies": {
     "three": "^0.180.0",

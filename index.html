@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b0d10">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -20,8 +20,8 @@
 </head>
 <body>
 
-<div id="stage">
-  <canvas id="view"></canvas>
+<div id="stage" inert>
+  <canvas id="view" tabindex="0" aria-label="3D 漫游画面。使用 W A S D 移动，按 H 查看帮助。"></canvas>
 
   <!-- 准星 -->
   <div id="crosshair" hidden><span></span><span></span></div>
@@ -29,16 +29,16 @@
   <!-- 顶部工具条 -->
   <div id="toolbar" hidden>
     <div class="tb-left">
-      <button class="tb" data-act="menu" title="设置"><i>⚙</i><span>设置</span></button>
-      <button class="tb" data-act="help" title="操作说明"><i>?</i><span>帮助</span></button>
+      <button class="tb" data-act="menu" title="设置" aria-label="设置"><i>⚙</i><span>设置</span></button>
+      <button class="tb" data-act="help" title="操作说明" aria-label="操作说明"><i>?</i><span>帮助</span></button>
     </div>
     <div class="tb-mid">
       <span id="place-name" class="place">未命名空间</span>
     </div>
     <div class="tb-right">
-      <button class="tb" data-act="reset" title="回到起点"><i>↺</i><span>复位</span></button>
-      <button class="tb" data-act="shot" title="截图"><i>▣</i><span>截图</span></button>
-      <button class="tb" data-act="full" title="全屏"><i>⛶</i><span>全屏</span></button>
+      <button class="tb" data-act="reset" title="回到起点" aria-label="回到起点"><i>↺</i><span>复位</span></button>
+      <button class="tb" data-act="shot" title="截图" aria-label="截图"><i>▣</i><span>截图</span></button>
+      <button class="tb" data-act="full" title="全屏" aria-label="全屏"><i>⛶</i><span>全屏</span></button>
     </div>
   </div>
 
@@ -51,16 +51,16 @@
   <!-- 移动端摇杆与按钮 -->
   <div id="joystick" hidden><div id="joy-base"><div id="joy-nub"></div></div></div>
   <div id="touch-actions" hidden>
-    <button class="ta" data-act="run">跑</button>
-    <button class="ta" data-act="up">↑</button>
-    <button class="ta" data-act="down">↓</button>
+    <button class="ta" data-act="run" aria-label="快走">跑</button>
+    <button class="ta" data-act="up" aria-label="上升">↑</button>
+    <button class="ta" data-act="down" aria-label="下降">↓</button>
   </div>
 
   <!-- 底部提示 -->
   <div id="hintbar" hidden></div>
 
   <!-- 加载进度 -->
-  <div id="loading" hidden>
+  <div id="loading" role="status" hidden>
     <div class="ld-box">
       <div class="ld-title">正在载入</div>
       <div class="ld-file" id="ld-file"></div>
@@ -72,15 +72,29 @@
 </div>
 
 <!-- ============ 启动页 ============ -->
-<div id="start" class="sheet">
+<div id="start" class="sheet" role="main">
   <div class="sheet-inner">
     <header class="brand">
       <h1>3D 看房</h1>
       <p class="sub">导入户型模型，像玩游戏一样在房子里走动 — 手机电脑都能打开</p>
     </header>
 
+    <noscript>请启用 JavaScript 后重新载入，才能进入 3D 看房。</noscript>
+    <section id="startup-error" role="alert" hidden>
+      <h2 id="startup-title">暂时无法进入 3D 看房</h2>
+      <p id="startup-reason"></p>
+      <button id="startup-retry" type="button" class="btn go">重新载入</button>
+      <a class="sample-preview" href="./assets/sample-room.jpg">查看样板间截图</a>
+    </section>
+
+    <div id="start-options" inert>
     <div class="choices">
-      <button class="choice primary" data-go="model">
+      <button class="choice primary" data-go="sample">
+        <div class="ci">🏠</div>
+        <div class="ct">先看看示例</div>
+        <div class="cd">打开一套内置样板间<br>先感受效果，再决定用哪种方式</div>
+      </button>
+      <button class="choice" data-go="model">
         <div class="ci">📦</div>
         <div class="ct">导入 3D 模型</div>
         <div class="cd">支持 .glb / .gltf / .obj / .fbx / .stl / .ply / .dae / .3mf<br>打包成 .zip 也可以，贴图会自动找到</div>
@@ -90,35 +104,55 @@
         <div class="ct">用户型图建房</div>
         <div class="cd">只有一张平面图也能走<br>标好比例，描出墙体，自动生成可漫游的 3D 空间</div>
       </button>
-      <button class="choice" data-go="sample">
-        <div class="ci">🏠</div>
-        <div class="ct">先看看示例</div>
-        <div class="cd">打开一套内置样板间<br>先感受效果，再决定用哪种方式</div>
-      </button>
     </div>
 
-    <div class="dropzone" id="dropzone">
-      <span>把模型文件或整个文件夹拖到这里 · 或 <b>点击选择文件</b></span>
-      <input type="file" id="file-input" accept=".glb,.gltf,.obj,.fbx,.stl,.ply,.dae,.3mf,.zip,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2" multiple hidden>
-    </div>
+    <button type="button" class="dropzone" id="dropzone">
+      拖入模型、文件夹或户型 JSON · 或 <b>点击选择文件</b>
+    </button>
+    <input type="file" id="file-input" accept=".json,.glb,.gltf,.obj,.fbx,.stl,.ply,.dae,.3mf,.zip,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2" multiple hidden>
+    <label class="import-unit">
+      模型单位
+      <select id="model-unit">
+        <option value="auto">自动估计</option>
+        <option value="m">米 (m)</option>
+        <option value="cm">厘米 (cm)</option>
+        <option value="mm">毫米 (mm)</option>
+        <option value="in">英寸 (in)</option>
+        <option value="ft">英尺 (ft)</option>
+      </select>
+      <span>已知单位时请在导入前指定</span>
+    </label>
 
     <div class="recent" id="recent" hidden>
       <div class="recent-h">服务器上已有的模型（点一下直接打开）</div>
       <div class="recent-list" id="recent-list"></div>
     </div>
 
+    </div>
     <footer class="start-foot">
-      <span id="runtime-note">正在检测环境…</span>
+      <span id="runtime-note" role="status">正在检测环境…</span>
+      <button id="slow-retry" class="btn" hidden>重新载入</button>
     </footer>
   </div>
 </div>
 
+<dialog id="model-picker" class="panel" aria-labelledby="model-picker-title">
+  <form method="dialog">
+    <header class="ph"><h2 id="model-picker-title">选择要打开的主模型</h2></header>
+    <select aria-label="主模型文件" autofocus></select>
+    <div class="panel-foot">
+      <button class="btn go" value="open">打开模型</button>
+      <button class="btn" value="cancel">取消</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- ============ 设置 ============ -->
-<div id="menu" class="sheet" hidden>
+<div id="menu" class="sheet" role="dialog" aria-modal="true" aria-labelledby="menu-title" hidden>
   <div class="sheet-inner panel">
     <header class="ph">
-      <h2>设置</h2>
-      <button class="x" data-act="close-menu">✕</button>
+      <h2 id="menu-title">设置</h2>
+      <button class="x" data-act="close-menu" aria-label="关闭设置">✕</button>
     </header>
     <div class="rows">
       <label class="row">
@@ -130,7 +164,7 @@
         <input type="range" id="s-fov" min="50" max="110" step="1" value="72">
       </label>
       <label class="row">
-        <span>鼠标灵敏度 <em id="v-sens">1.0</em></span>
+        <span>转头灵敏度 <em id="v-sens">1.0</em></span>
         <input type="range" id="s-sens" min="0.2" max="3" step="0.05" value="1">
       </label>
       <label class="row">
@@ -150,7 +184,7 @@
     </div>
     <div class="panel-foot">
       <button class="btn" data-act="share">复制分享链接</button>
-      <button class="btn" data-act="upload">上传到服务器</button>
+      <button class="btn" data-act="upload" hidden>上传到服务器</button>
       <button class="btn ghost" data-act="back">换一个场景</button>
     </div>
     <div class="perf" id="perf"></div>
@@ -158,11 +192,11 @@
 </div>
 
 <!-- ============ 帮助 ============ -->
-<div id="help" class="sheet" hidden>
+<div id="help" class="sheet" role="dialog" aria-modal="true" aria-labelledby="help-title" hidden>
   <div class="sheet-inner panel">
     <header class="ph">
-      <h2>怎么走</h2>
-      <button class="x" data-act="close-help">✕</button>
+      <h2 id="help-title">怎么走</h2>
+      <button class="x" data-act="close-help" aria-label="关闭帮助">✕</button>
     </header>
     <div class="keys">
       <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>前 / 左 / 后 / 右</span></div>
@@ -184,7 +218,7 @@
 <div id="plan-editor" class="sheet" hidden>
   <div class="pe-wrap">
 
-    <aside class="pe-side">
+    <aside id="plan-tools" class="pe-side" aria-label="户型图工具">
       <h2>户型图建房</h2>
 
       <ol class="pe-steps">
@@ -202,11 +236,11 @@
 
       <div class="pe-group">
         <div class="pe-lab">墙高 <em id="pe-hv">2.80</em> m</div>
-        <input type="range" id="pe-h" min="2" max="4" step="0.05" value="2.8">
+        <input type="range" id="pe-h" aria-label="墙高（米）" min="2" max="4" step="0.05" value="2.8">
         <div class="pe-lab">墙厚 <em id="pe-tv">0.12</em> m</div>
-        <input type="range" id="pe-t" min="0.06" max="0.5" step="0.01" value="0.12">
+        <input type="range" id="pe-t" aria-label="墙厚（米）" min="0.06" max="0.5" step="0.01" value="0.12">
         <div class="pe-lab">默认门宽 <em id="pe-dv">0.90</em> m</div>
-        <input type="range" id="pe-d" min="0.6" max="2.4" step="0.05" value="0.9">
+        <input type="range" id="pe-d" aria-label="默认门宽（米）" min="0.6" max="2.4" step="0.05" value="0.9">
       </div>
 
       <div class="pe-group">
@@ -225,7 +259,7 @@
         <button class="btn wide" data-tool="calibrate">① 在图上点两处已知距离</button>
         <div class="pe-calib">
           <span>两点实际距离</span>
-          <input type="number" id="pe-calb" value="3" min="0.1" max="100" step="0.1">
+          <input type="number" id="pe-calb" aria-label="两点实际距离（米）" value="3" min="0.1" max="100" step="0.1">
           <span>米</span>
         </div>
         <button class="btn wide" data-pe="calib-apply">② 应用，算出比例尺</button>
@@ -246,16 +280,58 @@
     </aside>
 
     <div class="pe-canvas">
-      <canvas id="plan-canvas"></canvas>
+      <canvas id="plan-canvas" aria-label="户型图绘制区域"></canvas>
       <div class="pe-hud" id="pe-hud"></div>
-      <button class="pe-toggle" data-pe="side-toggle" title="显示 / 隐藏侧栏">☰</button>
+      <button class="pe-toggle" data-pe="side-toggle" title="显示 / 隐藏侧栏" aria-label="显示或隐藏户型图工具" aria-controls="plan-tools" aria-expanded="false">☰</button>
     </div>
 
   </div>
 </div>
 
-<div id="toast" hidden></div>
+<div id="toast" role="status" hidden></div>
 
-<script type="module" src="./src/main.js"></script>
+<!-- 在入口模块之外捕获依赖缺失、WebGL 创建失败和异步初始化异常。 -->
+<script type="module">
+  const note = document.getElementById('runtime-note')
+  const options = document.getElementById('start-options')
+  const retry = document.getElementById('startup-retry')
+  const slowRetry = document.getElementById('slow-retry')
+  for (const button of [retry, slowRetry]) {
+    button.addEventListener('click', () => location.reload())
+  }
+  const slow = setTimeout(() => {
+    if (note.textContent !== '正在检测环境…') return
+    note.textContent = '启动时间较长，请检查网络，或重新载入。'
+    slowRetry.hidden = false
+  }, 15000)
+  let modulesReady = false
+  try {
+    const { start } = await import('./src/main.js')
+    modulesReady = true
+    await start()
+    options.inert = false
+  } catch (err) {
+    console.error('[启动失败]', err)
+    const webgl = /webgl/i.test(err?.message || '')
+    let reason = '请刷新页面重试。如果仍然无法打开，请尝试更新浏览器。'
+    if (location.protocol === 'file:') {
+      reason = '不能直接双击打开网页。请在项目目录运行 npm start，再打开终端显示的网址。'
+    } else if (webgl) {
+      reason = '此设备未能启动 WebGL 2。请在浏览器设置里开启硬件加速，重启浏览器后重试，或换一台支持 WebGL 2 的设备。'
+    } else if (!modulesReady) {
+      reason = '页面资源未能加载。请检查网络连接，或确认服务器包含 src 和 vendor 文件夹。'
+    }
+    document.getElementById('start').hidden = false
+    document.getElementById('loading').hidden = true
+    options.hidden = true
+    document.getElementById('startup-reason').textContent = reason
+    document.getElementById('startup-error').hidden = false
+    note.textContent = webgl ? '启动失败：WebGL 2 不可用' : '启动失败'
+    retry.focus({ preventScroll: true })
+  } finally {
+    clearTimeout(slow)
+    slowRetry.hidden = true
+  }
+</script>
 </body>
 </html>

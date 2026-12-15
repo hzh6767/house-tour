@@ -1,6 +1,6 @@
 // 总装。把渲染、玩家、碰撞、小地图、UI 串起来。
 import * as THREE from 'three'
-import { $, $$, toast, clamp, damp, b64decode, b64encode, isTouch, isMobile, detectQuality, formatBytes, copyText, baseName, stripExt } from './util.js'
+import { $, $$, toast, clamp, damp, b64decode, downloadBlob, isTouch, isMobile, detectQuality, formatBytes, copyText, baseName, stripExt } from './util.js'
 import { Environment } from './env.js'
 import { CollisionWorld, initCollisionBackend, hasBVH } from './collision.js'
 import { Player, Joystick } from './player.js'
@@ -10,6 +10,9 @@ import { buildSampleHouse, SAMPLE_NAME } from './sample.js'
 import { PlanEditor } from './plan.js'
 import { bakeFootprint } from './raster.js'
 import { loadModelFile, loadModelUrl, disposeLoaded, setRenderer, MODEL_EXT } from './loader.js'
+import { chooseEntry, droppedFiles } from './import-ui.js'
+
+import { MAX_PLAN_BYTES, isModelPath, shareAction, uploadCandidate, uploadScene } from './sharing.js'
 
 const QUALITY_NAMES = ['自动', '流畅', '均衡', '精细']
 
@@ -22,7 +25,6 @@ class App {
 
     this.quality = detectQuality()
     this.autoQuality = true
-    this.qualityExplicit = 0
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
@@ -59,11 +61,9 @@ class App {
     this._frameTimes = []
     this._autoTuneAt = 0
     this._tuneIdx = 0
-    this._tuneLadder = []
 
     this._last = performance.now()
     this._hinted = new Set()
-    this._footprintPending = null
     this._footprintCell = 0.1
     this.ready = false
     // 太阳位置的基准偏移，finalizeScene 里会按场景尺寸重算
@@ -82,10 +82,8 @@ class App {
     window.addEventListener('resize', () => this.resize())
 
     this.env.buildIBL()
-    this.env.buildSky()
+    this.env.buildSky(this.camera.far)
     this.env.buildGround(220)
-    this.env.setQuality(this.quality)
-
     this.applySettings()
     this.bindUI()
     this.bindMinimap()
@@ -126,26 +124,26 @@ class App {
 
   frame() {
     const now = performance.now()
-    const dt = Math.min((now - this._last) / 1000, 0.1)
+    const elapsed = (now - this._last) / 1000
     this._last = now
 
-    // 帧率统计
-    if (dt > 0) {
-      this._frameTimes.push(1 / dt)
+    // 帧率必须用实际经过的时间；物理步长的上限不能掩盖卡顿。
+    if (elapsed > 0) {
+      this._frameTimes.push(elapsed)
       if (this._frameTimes.length > 60) this._frameTimes.shift()
       let sum = 0
       for (const f of this._frameTimes) sum += f
-      this.fps = sum / this._frameTimes.length
+      this.fps = this._frameTimes.length / sum
     }
 
-    this.player.update(dt)
+    this.player.update(Math.min(elapsed, 0.1))
 
     // 让太阳的阴影相机跟着玩家走，走到哪阴影都在
     const p = this.player.position
     this.env.sun.position.set(p.x + this._sunOffset.x, this._sunOffset.y, p.z + this._sunOffset.z)
     this.env.sun.target.position.set(p.x, p.y, p.z)
     this.env.sun.target.updateMatrixWorld()
-    if (this.env.sky) this.env.sky.position.set(p.x, this.env.sky.position.y, p.z)
+    if (this.env.sky) this.env.sky.position.copy(this.camera.position)
 
     this.renderer.render(this.scene, this.camera)
 
@@ -157,11 +155,11 @@ class App {
   }
 
   autoTune(now) {
-    if (!this.autoQuality || now < this._autoTuneAt) return
+    if (!this.ready || !this.autoQuality || now < this._autoTuneAt) return
     if (this._frameTimes.length < 45) return
     this._autoTuneAt = now + 2200
 
-    if (this.fps < 26 && this.quality > 0) {
+    if (this.fps < 26 && this.quality > 1) {
       this.setQuality(this.quality - 1, { auto: true })
     } else if (this.fps > 58 && this.quality < 3) {
       // 慢慢往上试，别来回抖
@@ -176,36 +174,35 @@ class App {
     this.updateStatsLine()
   }
 
-  setQuality(level, opts = {}) {
-    level = clamp(Math.round(level), 0, 3)
-    const prev = this.quality
-    this.quality = level
-    if (!opts.auto) {
-      this.autoQuality = false
-      this.qualityExplicit = level
-      this.settings.quality = level
-      this.saveSettings()
+  setQuality(level, { auto = false, force = false, save = true } = {}) {
+    // 0 仅代表用户选择了自动；实际渲染档位始终为 1–3。
+    const selected = clamp(Math.round(level), 0, 3)
+    if (!auto) {
+      this.autoQuality = selected === 0
+      this.settings.quality = selected
+      if (save) this.saveSettings()
     }
-    if (level === prev && !opts.force) return
-
-    this.renderer.setPixelRatio(this.pixelRatio())
-    this.resize()
-    this.env.setQuality(level === 0 ? 1 : level)
-    this.renderer.shadowMap.enabled = level >= 2
-
-    // 改完阴影设置要让材质重新编译
-    this.scene.traverse((o) => {
-      if (o.material) {
-        const list = Array.isArray(o.material) ? o.material : [o.material]
-        for (const m of list) if (m) m.needsUpdate = true
-      }
-    })
-
-    const q = $('#s-q')
-    if (q && opts.auto) q.value = String(level)
-    const lbl = $('#v-q')
-    if (lbl) lbl.textContent = QUALITY_NAMES[level] + (this.autoQuality ? '' : ' (手动)')
+    const actual = selected || detectQuality()
+    if (actual !== this.quality || force) {
+      this.quality = actual
+      this.renderer.setPixelRatio(this.pixelRatio())
+      this.resize()
+      this.applyShadows()
+      this._frameTimes.length = 0
+      this._autoTuneAt = performance.now() + 2200
+    }
+    this._tuneIdx = 0
+    $('#s-q').value = this.autoQuality ? '0' : String(actual)
+    $('#v-q').textContent = this.autoQuality ? `自动（${QUALITY_NAMES[actual]}）` : QUALITY_NAMES[actual] + ' (手动)'
     this.updateStatsLine()
+  }
+
+  applyShadows() {
+    this.env.setQuality(this.quality, $('#s-shadow').checked)
+    this.scene.traverse((o) => {
+      const list = Array.isArray(o.material) ? o.material : [o.material]
+      for (const m of list) if (m) m.needsUpdate = true
+    })
   }
 
   /* ══════════════ 场景装载 ══════════════ */
@@ -216,7 +213,10 @@ class App {
       this.sceneRoot.remove(this.current.root)
       this.current = null
     }
+    this.env.ground?.removeFromParent()
     this.collision.clear()
+    this.player.enabled = false
+    $('#toolbar').hidden = true
     this.minimap.setPlan(null)
     $('#minimap-wrap').hidden = true
     // 不清掉的话，返回启动页后面板里还会显示上一个模型的尺寸和面数
@@ -225,12 +225,26 @@ class App {
   }
 
   /** 通用：把 root 装进场景并做碰撞、地图、出生点 */
-  finalizeScene({ root, kind, name, walls = null, spawn = null, loaded = null, footprint = null }) {
-    this.sceneRoot.add(root)
-    root.updateMatrixWorld(true)
+  finalizeScene(data) {
+    // 延迟加载可能在同一帧完成。先收回旧场景，并在任何步骤失败时清理新场景。
+    if (this.current) this._clearScene()
+    const { root, kind, name, walls = null, loaded = null } = data
+    this.current = { root, kind, name, walls, loaded }
+    try {
+      this._mountScene(data)
+    } catch (err) {
+      this._clearScene()
+      throw err
+    }
+  }
 
+  _mountScene({ root, kind, name, walls = null, spawn = null, loaded = null, footprint = null }) {
+    root.updateMatrixWorld(true)
     const box = new THREE.Box3().setFromObject(root)
-    if (box.isEmpty()) throw new Error('场景里没有可用的几何体')
+    if (box.isEmpty() || ![...box.min, ...box.max].every(Number.isFinite)) {
+      throw new Error('场景里没有可用的几何体')
+    }
+    this.sceneRoot.add(root)
     const size = box.getSize(new THREE.Vector3())
 
     const center = box.getCenter(new THREE.Vector3())
@@ -256,36 +270,27 @@ class App {
       Math.max(size.z, 8) * 0.7
     )
 
-    // 出生点
-    let sp
-    if (spawn) {
-      sp = new THREE.Vector3(spawn.x, 0, spawn.z)
-    } else {
-      sp = this.findSpawn(box)
-    }
-    const g = this.collision.empty ? null : this.collision.groundAt(sp.x, sp.z, box.max.y + 2, 400, 0.5)
-    sp.y = g !== null ? g + 0.05 : box.min.y
+    // 保留通过净高检查的楼层。不能再从屋顶向下投射，否则会落在屋面。
+    const sp = this.collision.findSpawn(box, this.player.radius, this.player.height, spawn)
+    this.collision.pushOut(sp, this.player.radius, this.player.height)
+    const floor = this.collision.groundAt(sp.x, sp.z, sp.y, 0.55, 0.05)
+    if (floor !== null) sp.y = floor
     this.player.placeAt(sp, spawn?.yaw ?? 0)
-    if (!this.collision.empty) this.collision.pushOut(this.player.position, this.player.radius, this.player.height)
-    // 出生点如果悬空，往下吸到地面
-    if (!this.collision.empty) {
-      const g2 = this.collision.groundAt(this.player.position.x, this.player.position.z, this.player.position.y + 2, 400, 0.5)
-      if (g2 !== null) this.player.position.y = g2
-      this.player.spawn.copy(this.player.position)
-    }
 
     // 小地图数据
     if (walls && walls.length) {
       this.minimap.setPlan(planFromWalls(walls))
-      $('#minimap-wrap').hidden = false
+      $('#minimap-wrap').hidden = !$('#s-map').checked
     } else if (footprint) {
       this.minimap.setPlan(planFromGrid(footprint.grid, footprint.bounds))
-      $('#minimap-wrap').hidden = false
+      $('#minimap-wrap').hidden = !$('#s-map').checked
     } else {
       $('#minimap-wrap').hidden = true
     }
 
-    this.current = { root, kind, name, walls, loaded }
+    this._frameTimes.length = 0
+    this._tuneIdx = 0
+    this._autoTuneAt = performance.now() + 2200
     this.ready = true
 
     // 名字
@@ -311,56 +316,7 @@ class App {
     // 隐藏启动面板，开始走
     this.hideSheets()
     this.player.enabled = true
-    this.showHint('点击画面锁定鼠标，WASD 走动')
-    this.requestLockSoon()
-  }
-
-  findSpawn(box) {
-    const center = box.getCenter(new THREE.Vector3())
-    if (this.collision.empty) return new THREE.Vector3(center.x, box.min.y, center.z)
-
-    // 从中心向外撒一圈候选点，挑「站得住」的那个。
-    // 关键：取地面最低的候选点 —— 家具顶面比地板高，取最低就不会出生在茶几上。
-    const R = Math.max(1.4, Math.min(Math.max(box.max.x - box.min.x, box.max.z - box.min.z) * 0.18, 3.2))
-    const candidates = [
-      [0, 0], [R, 0], [-R, 0], [0, R], [0, -R],
-      [R * 0.7, R * 0.7], [-R * 0.7, -R * 0.7], [R * 0.7, -R * 0.7], [-R * 0.7, R * 0.7],
-      [R * 1.6, 0], [-R * 1.6, 0], [0, R * 1.6], [0, -R * 1.6],
-    ]
-
-    let best = null
-    for (const [dx, dz] of candidates) {
-      const x = center.x + dx
-      const z = center.z + dz
-      const g = this.collision.groundAt(x, z, box.max.y + 2, 400, 0.5)
-      if (g === null) continue
-      // 头顶要留得下一个人
-      const ceil = this.collision.ceilingAt(x, g + 0.2, g + 0.2, 3.2)
-      if (ceil !== null && ceil - g < 1.8) continue
-      if (!best || g < best.y) best = new THREE.Vector3(x, g, z)
-    }
-    // 一个候选点都不行时，退回中心
-    return best || new THREE.Vector3(center.x, box.min.y, center.z)
-  }
-
-  requestLockSoon() {
-    if (isTouch()) return
-    const el = this.canvas
-    // 先撤掉上一次还没触发的监听，否则连续载入几个场景会叠好几个，
-    // 用户第一次点击时会把 requestLock 连调多次
-    if (this._lockSoonHandler) {
-      window.removeEventListener('pointerdown', this._lockSoonHandler)
-      this._lockSoonHandler = null
-    }
-    const once = () => {
-      this._lockSoonHandler = null
-      this.player.requestLock()
-      window.removeEventListener('pointerdown', once)
-    }
-    this._lockSoonHandler = once
-    // 用户不点就不锁，浏览器不允许
-    window.addEventListener('pointerdown', once, { once: true })
-    void el
+    this.showHint(isTouch() ? '左侧移动 · 右侧滑动转头' : '点击画面锁定鼠标，WASD 走动')
   }
 
   loadSample() {
@@ -386,6 +342,8 @@ class App {
   }
 
   buildFromPlan(walls, opts = {}) {
+    // 保存与本轮几何体对应的墙段，而不是日后再次打开编辑器时的草稿。
+    const planJSON = JSON.stringify(this.plan.serialize())
     this.showLoading('正在生成 3D 空间…')
     this._clearScene()
     setTimeout(() => {
@@ -426,6 +384,7 @@ class App {
           walls,
           spawn: null,
         })
+        this.current.planJSON = planJSON
         this.hideLoading()
         toast(`已生成 ${walls.length} 段墙 · 面积约 ${((slab.bounds.maxX - slab.bounds.minX) * (slab.bounds.maxZ - slab.bounds.minZ)).toFixed(1)} ㎡`)
       } catch (err) {
@@ -440,6 +399,7 @@ class App {
   async loadFiles(files) {
     const list = Array.from(files || []).filter(Boolean)
     if (!list.length) return
+    if (list.length === 1 && extOf(list[0].name) === '.json') return this.loadPlanFile(list[0])
 
     // 多个文件：可能是 obj + mtl + 贴图，或者被拆开的 gltf
     const main = list.find((f) => MODEL_EXT.includes(extOf(f.name))) || list.find((f) => extOf(f.name) === '.zip')
@@ -448,12 +408,14 @@ class App {
       return
     }
 
-    this._lastFile = main
     this.showLoading(`准备载入 ${main.name}`)
     const t0 = performance.now()
 
     try {
       const loaded = await loadModelFile(main, {
+        files: list,
+        unit: $('#model-unit').value,
+        chooseEntry,
         onStage: (t) => this.setLoadingText(t, ''),
         onProgress: (p, label) => this.setLoadingProgress(p, label),
       })
@@ -461,9 +423,6 @@ class App {
       this._clearScene()
       this.setLoadingText('整理场景…', '')
       this.setLoadingProgress(96, '')
-
-      // 大模型先在后台烘小地图，不阻塞进入
-      this.footprintPending = loaded.object
 
       this.finalizeScene({
         root: loaded.object,
@@ -475,7 +434,7 @@ class App {
       const secs = (performance.now() - t0) / 1000
       this.showHint(`载入完成，用时 ${secs.toFixed(1)} 秒`)
       if (loaded.autoScale !== 1) {
-        toast(`模型单位看起来不是米，已自动缩放 ${loaded.autoScale.toFixed(3)} 倍`)
+        toast(`已按${loaded.sourceUnit === 'auto' ? '自动估计的毫米' : '所选单位'}换算，缩放 ${loaded.autoScale} 倍`)
       }
       this.hideLoading()
 
@@ -483,7 +442,7 @@ class App {
       setTimeout(() => this.bakeFootprintAsync(loaded.object), 400)
     } catch (err) {
       this.hideLoading()
-      this.fail(err, '模型载入失败')
+      if (err?.name !== 'AbortError') this.fail(err, '模型载入失败')
     }
   }
 
@@ -491,6 +450,9 @@ class App {
     this.showLoading(`载入 ${baseName(url)}`)
     try {
       const loaded = await loadModelUrl(url, {
+        unit: opts.unit ?? $('#model-unit').value,
+        entry: opts.entry,
+        chooseEntry,
         onStage: (t) => this.setLoadingText(t, ''),
         onProgress: (p, label) => this.setLoadingProgress(p, label),
       })
@@ -505,20 +467,21 @@ class App {
       setTimeout(() => this.bakeFootprintAsync(loaded.object), 400)
     } catch (err) {
       this.hideLoading()
-      this.fail(err, '载入失败')
+      if (err?.name !== 'AbortError') this.fail(err, '载入失败')
+      else if (!this.current) this.showSheet('#start')
     }
-    void opts
   }
 
   bakeFootprintAsync(root) {
     if (!root || this.current?.root !== root) return
     const run = () => {
+      if (this.current?.root !== root) return
       try {
         const fp = bakeFootprint(root, Math.max(0.06, this._footprintCell || 0.1))
         if (!fp) return
         if (this.current?.root !== root) return
         this.minimap.setPlan(planFromGrid(fp.grid, fp.bounds))
-        $('#minimap-wrap').hidden = false
+        $('#minimap-wrap').hidden = !$('#s-map').checked
       } catch (err) {
         console.warn('[footprint] 生成俯视图失败:', err?.message || err)
       }
@@ -585,25 +548,33 @@ class App {
   /* ══════════════ 面板 ══════════════ */
 
   showSheet(sel) {
-    $$('.sheet').forEach((s) => {
-      if (s.id !== 'plan-editor') s.hidden = true
-    })
-    const el = $(sel)
-    if (el) el.hidden = false
-    if (this.player) {
-      this.player.exitLock()
-      this.player.enabled = false
+    const sheet = $(sel)
+    if (!sheet) return
+    const dialog = sheet.getAttribute('role') === 'dialog'
+    const stage = $('#stage')
+    if (dialog && stage.contains(document.activeElement)) this._dialogOpener = document.activeElement
+    if (!dialog) this._dialogOpener = null
+    this.player.exitLock()
+    this.player.enabled = false
+    stage.inert = true
+    for (const el of $$('.sheet')) el.hidden = el !== sheet
+    if (dialog) {
+      sheet.scrollTop = 0
+      $('.x', sheet)?.focus({ preventScroll: true })
+    } else if (sel === '#start' && !$('#start-options').inert) {
+      $('[data-go="sample"]', sheet)?.focus()
     }
   }
 
   hideSheets() {
-    $$('.sheet').forEach((s) => {
-      s.hidden = true
-    })
-    if (this.player) {
-      this.player.enabled = true
-      $('#toolbar').hidden = false
-    }
+    for (const el of $$('.sheet')) el.hidden = true
+    $('#stage').inert = false
+    $('#toolbar').hidden = false
+    this.player.enabled = true
+    const opener = this._dialogOpener
+    this._dialogOpener = null
+    const target = opener?.getClientRects().length ? opener : this.canvas
+    target.focus({ preventScroll: true })
   }
 
   updateStatsLine() {
@@ -615,10 +586,10 @@ class App {
     parts.push(`DPR ${this.renderer.getPixelRatio().toFixed(2)}`)
     if (this.collision.triangles) parts.push(`碰撞面 ${(this.collision.triangles / 1000).toFixed(0)}k`)
     if (this.sceneInfo) {
-      const s = this.sceneInfo.size
-      parts.push(`空间 ${s.x.toFixed(1)}×${s.z.toFixed(1)}×${s.y.toFixed(1)} m`)
-      if (s.autoScale && s.autoScale !== 1) parts.push(`自动缩放 ${s.autoScale.toFixed(3)}×`)
-      if (s.stats) parts.push(`${(s.stats.triangles / 1000).toFixed(1)}k 面 / ${s.stats.textures} 贴图`)
+      const { size, autoScale, stats } = this.sceneInfo
+      parts.push(`空间 ${size.x.toFixed(1)}×${size.z.toFixed(1)}×${size.y.toFixed(1)} m`)
+      if (autoScale && autoScale !== 1) parts.push(`单位换算 ${autoScale}×`)
+      if (stats) parts.push(`${(stats.triangles / 1000).toFixed(1)}k 面 / ${stats.textures} 贴图`)
     }
     parts.push(isTouch() ? '触屏' : '键鼠')
     el.textContent = parts.join('  ·  ')
@@ -668,7 +639,10 @@ class App {
     window.addEventListener('drop', (e) => {
       e.preventDefault()
       dz.classList.remove('drag')
-      if (e.dataTransfer?.files?.length) this.loadFiles(e.dataTransfer.files)
+      if (e.dataTransfer?.files?.length) {
+        droppedFiles(e.dataTransfer).then((files) => this.loadFiles(files))
+          .catch((err) => this.fail(err, '无法读取拖入的文件'))
+      }
     })
 
     // 工具条
@@ -707,18 +681,7 @@ class App {
       this.saveSettings()
     })
     const q = $('#s-q')
-    q.addEventListener('input', () => {
-      const v = Number(q.value)
-      if (v === 0) {
-        this.autoQuality = true
-        this.setQuality(detectQuality(), { force: true })
-      } else {
-        this.setQuality(v)
-      }
-      $('#v-q').textContent = QUALITY_NAMES[v] + (v === 0 ? '' : ' (手动)')
-      this.settings.quality = v
-      this.saveSettings()
-    })
+    q.addEventListener('input', () => this.setQuality(Number(q.value)))
 
     const bind = (id, fn) => {
       const el = $(id)
@@ -728,15 +691,7 @@ class App {
         this.saveSettings()
       })
     }
-    bind('#s-shadow', (v) => {
-      this.env.sun.castShadow = v
-      this.renderer.shadowMap.enabled = v
-      this.scene.traverse((o) => {
-        const list = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []
-        for (const m of list) if (m) m.needsUpdate = true
-      })
-      if (v) this.env.setQuality(this.quality)
-    })
+    bind('#s-shadow', () => this.applyShadows())
     bind('#s-bob', (v) => {
       this.player.bobEnabled = v
     })
@@ -765,8 +720,11 @@ class App {
     })
 
     // 画布点击 → 锁鼠标
-    this.canvas.addEventListener('mousedown', () => {
-      if (this.ready && !isTouch() && !this.player.locked) this.player.requestLock()
+    // 只在用户主动点画面时锁定。初次进入时点工具栏不能抢走焦点。
+    this.canvas.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || !this.ready || !this.player.enabled || isTouch()) return
+      this.canvas.focus({ preventScroll: true })
+      if (!this.player.locked) this.player.requestLock()
     })
 
     // 玩家回调
@@ -781,12 +739,30 @@ class App {
 
     // 键盘快捷键
     window.addEventListener('keydown', (e) => {
-      if ($('#plan-editor').hidden === false) return
-      const t = e.target
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
+      if (e.defaultPrevented || e.isComposing || !$('#plan-editor').hidden) return
+      const dialog = $('.sheet[role="dialog"]:not([hidden])')
+      if (dialog) {
+        // 设置中的滑块、复选框也应能用 Esc 关闭，对话框内不触发漫游快捷键。
+        if (e.key === 'Escape' || (dialog.id === 'help' && e.code === 'KeyH' && !e.repeat)) {
+          e.preventDefault()
+          this.act(dialog.id === 'menu' ? 'close-menu' : 'close-help')
+        } else if (e.key === 'Tab') {
+          const controls = $$('button, input, select, textarea, a[href]', dialog)
+            .filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length)
+          const first = controls[0]
+          const last = controls[controls.length - 1]
+          if (first && document.activeElement === (e.shiftKey ? first : last)) {
+            e.preventDefault()
+            ;(e.shiftKey ? last : first).focus()
+          }
+        }
+        return
+      }
+      if (!this.ready || !this.player.enabled || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return
+      if (e.target?.matches?.('input, textarea, select, [contenteditable="true"]')) return
       switch (e.code) {
         case 'KeyH':
-          this.act($('#help').hidden ? 'help' : 'close-help')
+          this.act('help')
           break
         case 'KeyR':
           this.player.respawn()
@@ -811,10 +787,6 @@ class App {
           this.player.setFly(!this.player.fly)
           toast(this.player.fly ? '自由飞行：Q 下降 / E 上升' : '回到步行模式')
           break
-        case 'Escape':
-          this.act('close-menu')
-          this.act('close-help')
-          break
         default:
           break
       }
@@ -832,6 +804,7 @@ class App {
   act(name) {
     switch (name) {
       case 'menu':
+        this.updateShareControls()
         this.showSheet('#menu')
         break
       case 'close-menu':
@@ -896,53 +869,77 @@ class App {
     }
   }
 
+  updateShareControls() {
+    const upload = $('#menu [data-act="upload"]')
+    if (upload) {
+      upload.hidden = !this.canUpload || !uploadCandidate(this.current)
+      upload.disabled = !!this.current?.uploading
+      upload.textContent = upload.disabled ? '正在上传…' : '上传到服务器'
+    }
+    const share = $('#menu [data-act="share"]')
+    if (share) {
+      const action = shareAction(this.current, location.href, this.canUpload)
+      share.textContent = action.json ? '导出户型 JSON' : action.url ? '复制分享链接' : '如何分享'
+    }
+  }
+
   async share() {
-    const params = new URLSearchParams()
-    if (this.current?.kind === 'sample') {
-      params.set('s', '1')
-    } else if (this.current?.kind === 'plan') {
-      const s = this.plan.toShareString()
-      if (s.length < 6000) params.set('p', s)
-      else {
-        toast('户型太复杂，分享链接会很长，建议改用「上传到服务器」')
-        return
-      }
-    } else if (this.current?.loaded?.url) {
-      params.set('m', this.current.loaded.url)
-    } else {
-      toast('这个模型是本地临时载入的，服务器上没有。先用「上传到服务器」再分享')
+    const { url, local, json, message } = shareAction(this.current, location.href, this.canUpload)
+    if (message) return toast(message, 5500)
+    if (json) {
+      const blob = new Blob([json], { type: 'application/json' })
+      if (blob.size > MAX_PLAN_BYTES) return toast('户型数据超过 32 MB，请减少墙段后再导出')
+      downloadBlob(blob, 'house-tour-plan.json')
+      toast('户型已导出，不含底图。对方把 JSON 拖进首页即可打开。', 5500)
       return
     }
-    const url = location.origin + location.pathname + '?' + params.toString()
     const ok = await copyText(url)
-    toast(ok ? '分享链接已复制到剪贴板' : '复制失败，链接是：' + url.slice(0, 80) + '…', ok ? 2400 : 6000)
+    if (!ok) window.prompt('请手动复制完整链接：', url)
+    if (local) {
+      toast((ok ? '已复制本机链接。' : '') + '此地址仅本机可用。分享给同一 Wi-Fi 下的设备，请用终端显示的局域网地址打开后再复制。', 7200)
+    } else if (ok) toast('分享链接已复制到剪贴板')
   }
 
   async uploadCurrent() {
-    const f = this._lastFile
-    if (!f) {
-      toast('只有从本机拖入的模型才能上传。请重新拖一次文件，或直接放进 models 文件夹')
-      return
-    }
-    this.showLoading('正在上传到服务器…')
-    this.setLoadingProgress(5, '')
+    const scene = this.current
+    if (!this.canUpload) return toast('当前页面不支持上传。请在运行服务器的电脑上打开 localhost。', 5000)
+    if (scene?.uploading) return
+    if (!uploadCandidate(scene)) return toast('请先导入单个本机模型或包含全部贴图的 ZIP。')
+    scene.uploading = true
+    this.updateShareControls()
     try {
-      const res = await fetch('/_upload?name=' + encodeURIComponent(f.name), {
-        method: 'POST',
-        body: f,
-        headers: { 'Content-Type': 'application/octet-stream' },
-      })
-      const text = await res.text()
-      if (!res.ok) throw new Error(text || `HTTP ${res.status}`)
-      const json = JSON.parse(text)
-      this.setLoadingProgress(100, formatBytes(json.size))
-      this.hideLoading()
-      toast(`已上传，可以分享链接了：${json.url}`)
-      if (this.current?.loaded) this.current.loaded.url = json.url
-      this.refreshRecent()
+      if (await uploadScene(scene, () => this.current === scene)) {
+        toast('已上传，可以复制此模型的分享链接。')
+        this.refreshRecent()
+      }
     } catch (err) {
-      this.hideLoading()
-      toast('上传失败：' + (err?.message || err), 5000)
+      if (scene === this.current) toast('上传失败：' + (err?.message || err), 5000)
+    } finally {
+      scene.uploading = false
+      if (scene === this.current) this.updateShareControls()
+    }
+  }
+
+  openSharedPlan(json) {
+    const payload = JSON.parse(json)
+    if (payload?.v !== 1 || !Array.isArray(payload.walls) || payload.walls.length > 5000 ||
+        payload.walls.some(w => w?.o?.length > 64)) {
+      throw new Error('需要 v1 户型 JSON，最多 5000 段墙、每段最多 64 个洞口')
+    }
+    const data = PlanEditor.deserialize(payload)
+    if (!data.walls.some(w => Math.hypot(w.bx - w.ax, w.bz - w.az) > 0.2 * data.ppm)) {
+      throw new Error('户型里没有可生成的墙段')
+    }
+    this.plan.restore(data)
+    this.buildFromPlan(this.plan.toWalls(), { height: data.wallHeight, name: '分享的户型' })
+  }
+
+  async loadPlanFile(file) {
+    try {
+      if (file.size > MAX_PLAN_BYTES) throw new Error('户型 JSON 不能超过 32 MB')
+      this.openSharedPlan(await file.text())
+    } catch (err) {
+      toast('导入户型失败：' + (err?.message || err), 5200)
     }
   }
 
@@ -952,9 +949,17 @@ class App {
     const wrap = $('#recent')
     const list = $('#recent-list')
     try {
-      const res = await fetch('/_models')
+      // 静态站不会提供模型列表或上传接口，不向 Pages 请求不存在的 API。
+      const head = await fetch('./index.html', { method: 'HEAD', cache: 'no-store' })
+      if (head.headers.get('X-House-Tour-Api') !== '1') {
+        this.canUpload = false
+        wrap.hidden = true
+        return
+      }
+      const res = await fetch('./_models', { cache: 'no-store' })
       if (!res.ok) throw new Error('HTTP ' + res.status)
-      const { models } = await res.json()
+      const { models, canUpload } = await res.json()
+      this.canUpload = canUpload === true
       if (!models?.length) {
         wrap.hidden = true
         return
@@ -974,16 +979,28 @@ class App {
         list.appendChild(b)
       }
     } catch {
+      this.canUpload = false
       wrap.hidden = true
+    } finally {
+      this.updateShareControls()
     }
   }
 
   /* ══════════════ 户型图编辑器 ══════════════ */
 
   openPlanEditor() {
-    this.player.exitLock()
-    this.player.enabled = false
-    $('#plan-editor').hidden = false
+    this.showSheet('#plan-editor')
+    const side = $('.pe-side')
+    const toggle = $('[data-pe="side-toggle"]')
+    const syncDrawer = () => {
+      const narrow = window.matchMedia('(max-width: 760px)').matches
+      const open = side.classList.contains('open')
+      side.inert = narrow && !open
+      toggle.setAttribute('aria-expanded', String(open))
+    }
+    syncDrawer()
+    const first = side.inert ? toggle : $('[data-pe="pick-image"]')
+    first?.focus({ preventScroll: true })
     this.plan.resize()
     this.plan.fitView()
     this.plan.setTool(this.plan.tool)
@@ -993,6 +1010,13 @@ class App {
     if (!this._planBound) {
       this._planBound = true
       const pe = this.plan
+      window.matchMedia('(max-width: 760px)').addEventListener('change', syncDrawer)
+      const closeDrawer = () => {
+        if (!side.classList.contains('open')) return
+        side.classList.remove('open')
+        syncDrawer()
+        if (side.inert) toggle.focus({ preventScroll: true })
+      }
 
       $$('[data-pe]').forEach((b) =>
         b.addEventListener('click', async () => {
@@ -1005,8 +1029,11 @@ class App {
             pe.walls = []
             pe._changed()
           } else if (a === 'calib-apply') this.applyCalibration()
-          else if (a === 'side-toggle') $('.pe-side')?.classList.toggle('open')
-          else if (a === 'close') this.closePlanEditor()
+          else if (a === 'side-toggle') {
+            side.classList.toggle('open')
+            syncDrawer()
+            if (!side.inert) $('[data-pe="pick-image"]').focus({ preventScroll: true })
+          } else if (a === 'close') this.closePlanEditor()
           else if (a === 'build') this.buildFromPlanEditor()
           else if (a === 'fit') {
             pe.fitView()
@@ -1015,29 +1042,37 @@ class App {
         })
       )
 
-      $$('.tool').forEach((b) => b.addEventListener('click', () => pe.setTool(b.dataset.tool)))
+      $$('.tool').forEach((b) => b.addEventListener('click', () => {
+        pe.setTool(b.dataset.tool)
+        closeDrawer()
+      }))
       $('#plan-file').addEventListener('change', (e) => {
         const f = e.target.files?.[0]
         if (f) pe.loadImageFile(f)
         e.target.value = ''
       })
 
-      const h = $('#pe-h')
-      h.addEventListener('input', () => {
-        pe.wallHeight = Number(h.value)
-        $('#pe-hv').textContent = pe.wallHeight.toFixed(2)
-      })
-      const t = $('#pe-t')
-      t.addEventListener('input', () => {
-        pe.wallThickness = Number(t.value) * pe.ppm
-        $('#pe-tv').textContent = Number(t.value).toFixed(2)
+      // 拖动滑块只记一次撤销，避免一次调节挤掉整段描墙历史。
+      const bindDimension = (id, apply) => {
+        const input = $('#' + id)
+        let editing = false
+        input.addEventListener('input', () => {
+          if (!editing) pe.push()
+          editing = true
+          apply(Number(input.value))
+          pe._changed()
+        })
+        input.addEventListener('change', () => { editing = false })
+        input.addEventListener('blur', () => { editing = false })
+      }
+      bindDimension('pe-h', value => { pe.wallHeight = value })
+      bindDimension('pe-t', value => {
+        pe.wallThickness = value * pe.ppm
         for (const w of pe.walls) w.t = pe.wallThickness
-        pe.draw()
       })
-      const d = $('#pe-d')
-      d.addEventListener('input', () => {
-        pe.doorWidth = Number(d.value) * pe.ppm
-        $('#pe-dv').textContent = Number(d.value).toFixed(2)
+      bindDimension('pe-d', value => { pe.doorWidth = value * pe.ppm })
+      $('#pe-calb').addEventListener('input', () => {
+        if (pe.calib) pe.draw()
       })
       $('#pe-snap').addEventListener('change', (e) => {
         pe.snap = e.target.checked
@@ -1053,7 +1088,9 @@ class App {
       // 侧栏里额外标定工具按钮（和画布上的「标定」是同一个工具）
       $$('[data-tool="calibrate"]').forEach((b) =>
         b.addEventListener('click', () => {
+          pe.calib = null
           pe.setTool('calibrate')
+          closeDrawer()
           toast('在图上点两处已知距离的两端，再填实际米数并点「应用」')
         })
       )
@@ -1101,38 +1138,26 @@ class App {
       toast('先在图上点两处已知距离的两端（左侧「比例标定」按钮，或按 5）')
       return
     }
-    const meters = clamp(Number($('#pe-calb').value) || 0, 0.1, 200)
+    const input = $('#pe-calb')
+    const meters = input.valueAsNumber
+    if (!Number.isFinite(meters) || meters < Number(input.min) || meters > Number(input.max)) {
+      toast(`请填写 ${input.min} 到 ${input.max} 米之间的实际距离`)
+      input.focus()
+      return
+    }
     const px = Math.hypot(c.b.x - c.a.x, c.b.z - c.a.z)
     if (px < 8) {
       toast('两点太近了，重新点一下更远的两处')
       return
     }
-    const oldPpm = pe.ppm
     const newPpm = px / meters
-    pe.ppm = newPpm
-    pe.calibrated = true
-
-    // 已有的墙段按比例换算，免得描完之后标定会跑偏
-    if (pe.walls.length && Math.abs(newPpm - oldPpm) > 1e-6) {
-      const k = newPpm / oldPpm
-      for (const w of pe.walls) {
-        w.ax *= k
-        w.az *= k
-        w.bx *= k
-        w.bz *= k
-        w.t = (w.t || pe.wallThickness) * k
-        for (const o of w.openings || []) {
-          o.c *= k
-          o.w *= k
-        }
-      }
-      pe.wallThickness *= k
-      pe.doorWidth *= k
+    try {
+      pe.calibrate(newPpm)
+    } catch (err) {
+      if (!(err instanceof RangeError)) throw err
+      toast(err.message)
+      return
     }
-
-    pe.calib = null
-    pe.setTool('wall')
-    pe._changed()
     toast(`比例尺已设定：1 米 ≈ ${newPpm.toFixed(1)} 像素（图上 ${px.toFixed(0)}px = ${meters} 米）`)
   }
 
@@ -1165,11 +1190,15 @@ class App {
       if (!this.ready) return
       const p = new THREE.Vector3(x, this.player.position.y, z)
       if (!this.collision.empty) {
-        const g = this.collision.groundAt(x, z, p.y + 2, 400, 0.5)
-        if (g !== null) p.y = g + 0.05
+        const g = this.collision.groundAt(x, z, p.y, 400, this.player.stepUp)
+        if (g === null || this.collision.ceilingAt(x, z, g + 0.005, this.player.height - 0.006) !== null) {
+          this.showHint('此处空间不足，请选择其他位置')
+          return
+        }
+        p.y = g
         this.collision.pushOut(p, this.player.radius, this.player.height)
       }
-      this.player.placeAt(p, this.player.yaw)
+      this.player.placeAt(p, this.player.yaw, false)
       this.showHint('已移动到点击位置')
     }
   }
@@ -1204,7 +1233,7 @@ class App {
         const a = b.dataset.act
         if (a === 'up') this.player.keys.delete('KeyE')
         if (a === 'down') this.player.keys.delete('KeyQ')
-        b.classList.remove('on')
+        if (a !== 'run') b.classList.remove('on')
       }
       b.addEventListener('pointerup', release)
       // 手指被系统手势/来电打断时不会收到 pointerup，按键会一直卡住，这里兜住
@@ -1264,13 +1293,7 @@ class App {
       if (s[id] !== undefined) $(k).checked = s[id]
     }
     this.player.bobEnabled = $('#s-bob').checked
-    if (s.quality !== undefined && s.quality !== 0) {
-      $('#s-q').value = String(s.quality)
-      this.autoQuality = false
-      this.setQuality(s.quality, { force: true })
-    } else {
-      this.setQuality(this.quality, { force: true })
-    }
+    this.setQuality(s.quality ?? 0, { force: true, save: false })
   }
 
   /* ══════════════ 深链接 ══════════════ */
@@ -1284,8 +1307,8 @@ class App {
     // 只允许加载本站 models/ 目录里的文件。不限制的话 ?m=//evil.com/x.glb 这种
     // 协议相对地址也能过正则，等于让链接随便指去外部地址加载内容。
     const m = p.get('m')
-    if (m && /^models\/[\w.一-龥-]{1,120}$/.test(m) && !m.includes('..')) {
-      await this.loadUrl(m)
+    if (isModelPath(m)) {
+      await this.loadUrl(m, { unit: p.get('unit') || 'auto', entry: p.get('entry') })
       return
     } else if (m) {
       toast('分享链接里的模型地址不合法，只能是 models/ 下的文件')
@@ -1293,14 +1316,7 @@ class App {
     const planStr = p.get('p')
     if (planStr) {
       try {
-        const data = PlanEditor.deserialize(b64decode(planStr))
-        this.plan.ppm = data.ppm
-        this.plan.wallThickness = data.wallThickness
-        this.plan.wallHeight = data.wallHeight
-        this.plan.calibrated = true
-        this.plan.walls = data.walls
-        const walls = this.plan.toWalls()
-        this.buildFromPlan(walls, { height: data.wallHeight, name: '分享的户型' })
+        this.openSharedPlan(b64decode(planStr))
         return
       } catch (err) {
         toast('分享链接里的户型数据解析失败：' + (err?.message || err))
@@ -1315,15 +1331,12 @@ function extOf(name) {
   return i < 0 ? '' : String(name).slice(i).toLowerCase()
 }
 
-// 启动
-const app = new App()
-window.__tour = app
-app.init().catch((err) => {
-  console.error(err)
-  const note = $('#runtime-note')
-  if (note) note.textContent = '启动失败：' + (err?.message || err)
-  toast('启动失败：' + (err?.message || err), 8000)
-})
+// 由页面入口统一处理模块加载、构造、异步初始化三个阶段的异常。
+export async function start() {
+  const app = new App()
+  window.__tour = app
+  await app.init()
+}
 
 // 方便排查
 window.addEventListener('error', (e) => {

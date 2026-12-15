@@ -1,80 +1,13 @@
-// 端到端测试：用 Chrome DevTools 协议驱动真实浏览器，验证载入、行走、碰撞、小地图。
-// 用法:  node scripts/e2e.mjs            （需要 npm start 已在 5173 端口运行）
-//        node scripts/e2e.mjs --keep     （结束后不关 Chrome，方便看）
-import { spawn } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import fs from 'node:fs'
-import http from 'node:http'
+// Node.js >=22.4 + Chrome/Chromium/Edge（可用 CHROME 指定路径）。
+// npm test: 专用的临时后端和模型；npm run test:pages: /house-tour/ 纯静态部署。
+import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { makeRuntime } from './test-runtime.mjs'
 
-const BASE = process.env.BASE || 'http://localhost:5173'
-const PORT = 9333
-const KEEP = process.argv.includes('--keep')
-const CANDIDATES = [
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-]
-const chromePath = process.env.CHROME || CANDIDATES.find((p) => fs.existsSync(p))
-if (!chromePath) {
-  console.error('找不到 Chrome/Edge，请设置 CHROME 环境变量')
-  process.exit(2)
-}
-
-const getJSON = (url) =>
-  new Promise((res, rej) => {
-    http.get(url, (r) => {
-      let s = ''
-      r.on('data', (c) => (s += c))
-      r.on('end', () => {
-        try {
-          res(JSON.parse(s))
-        } catch (e) {
-          rej(e)
-        }
-      })
-    }).on('error', rej)
-  })
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-
-// 本脚本需要 5173 端口已在提供服务。以前它只假设 `npm start` 已经跑起来了，
-// 于是干净检出下 `npm test` 必然卡在「样板间就绪」超时。这里改成：没有现成的
-// 服务器就自己起一个（复用 serve.js），退出时再收掉，保证 npm test 自给自足。
-let ownedServer = null
-
-function serverAlive() {
-  return new Promise((res) => {
-    const u = new URL(BASE)
-    const req = http.get(
-      { host: u.hostname, port: u.port || 80, path: '/', timeout: 2000 },
-      (r) => { r.resume(); res(true) }
-    )
-    req.on('error', () => res(false))
-    req.on('timeout', () => { req.destroy(); res(false) })
-  })
-}
-
-async function ensureServer() {
-  if (await serverAlive()) return
-  const servePath = fileURLToPath(new URL('../serve.js', import.meta.url))
-  ownedServer = spawn(process.execPath, [servePath], {
-    cwd: fileURLToPath(new URL('..', import.meta.url)),
-    stdio: ['ignore', 'ignore', 'ignore'],
-    env: { ...process.env, PORT: String(new URL(BASE).port || 5173) },
-  })
-  for (let i = 0; i < 80; i++) {
-    if (await serverAlive()) return
-    await sleep(250)
-  }
-  throw new Error(`dev server 未能在 ${BASE} 提供服务`)
-}
-
-function stopServer() {
-  if (!ownedServer) return
-  try { ownedServer.kill() } catch {}
-  ownedServer = null
-}
+const pages = process.argv.includes('--pages')
+const dist = process.argv.find(arg => arg.startsWith('--dist='))?.slice(7)
+const runtime = makeRuntime()
+let BASE
 
 let fails = 0
 let passes = 0
@@ -84,24 +17,6 @@ function check(name, cond, extra = '') {
   if (ok) passes++
   else fails++
 }
-
-const chrome = spawn(
-  chromePath,
-  [
-    '--headless=new',
-    '--disable-gpu',
-    '--use-angle=swiftshader',
-    '--enable-unsafe-swiftshader',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-extensions',
-    '--window-size=1100,700',
-    `--remote-debugging-port=${PORT}`,
-    '--user-data-dir=' + fs.mkdtempSync(process.env.TEMP + '/ht-e2e-'),
-    'about:blank',
-  ],
-  { stdio: 'ignore' }
-)
 
 let ws
 let msgId = 0
@@ -115,7 +30,13 @@ function send(method, params = {}, sid = sessionId) {
   const msg = { id, method, params }
   if (sid) msg.sessionId = sid
   ws.send(JSON.stringify(msg))
-  return new Promise((res, rej) => pending.set(id, { res, rej, method }))
+  return new Promise((res, rej) => {
+    const timer = setTimeout(() => {
+      pending.delete(id)
+      rej(new Error('浏览器超时: ' + method))
+    }, 90000)
+    pending.set(id, { res, rej, method, timer })
+  })
 }
 
 async function evaluate(expr, { awaitPromise = true } = {}) {
@@ -138,6 +59,7 @@ async function waitFor(expr, timeoutMs = 60000, label = expr) {
     try {
       v = await evaluate(expr)
     } catch (e) {
+      if (ws.readyState !== WebSocket.OPEN) throw e
       v = undefined
     }
     if (v) return v
@@ -147,21 +69,17 @@ async function waitFor(expr, timeoutMs = 60000, label = expr) {
 }
 
 async function main() {
-  // 先确保服务器在跑，否则后续 Page.navigate 拿不到页面
-  await ensureServer()
-  // 等调试端口起来
-  let version
-  for (let i = 0; i < 60; i++) {
-    try {
-      version = await getJSON(`http://127.0.0.1:${PORT}/json/version`)
-      break
-    } catch {
-      await sleep(250)
+  if (process.env.BASE) throw new Error('为保护已有模型，请取消 BASE；测试只使用独立的临时服务。')
+  BASE = pages ? await runtime.servePages(dist) : await runtime.serveApp()
+  console.log('隔离测试：' + BASE)
+  ws = new WebSocket(await runtime.launchChrome())
+  ws.onclose = () => {
+    for (const p of pending.values()) {
+      clearTimeout(p.timer)
+      p.rej(new Error('浏览器已关闭: ' + p.method))
     }
+    pending.clear()
   }
-  if (!version) throw new Error('Chrome 调试端口没有起来')
-
-  ws = new WebSocket(version.webSocketDebuggerUrl)
   await new Promise((res, rej) => {
     ws.onopen = res
     ws.onerror = rej
@@ -170,6 +88,7 @@ async function main() {
     const m = JSON.parse(ev.data)
     if (m.id && pending.has(m.id)) {
       const p = pending.get(m.id)
+      clearTimeout(p.timer)
       pending.delete(m.id)
       if (m.error) p.rej(new Error(`${p.method}: ${m.error.message}`))
       else p.res(m.result)
@@ -293,6 +212,17 @@ async function main() {
   const glErr = await evaluate(`window.__tour.renderer.getContext().getError()`)
   check('WebGL 无错误', glErr === 0, `getError=${glErr}`)
 
+  if (pages) {
+    await testKeyboardAndMap()
+    check('静态版在项目子目录下实际渲染样板间', await evaluate(`
+      location.pathname === '/house-tour/' && window.__tour.renderer.info.render.calls > 0
+    `))
+    check('静态版没有可用的后台上传按钮', await evaluate(`(() => {
+      const upload = document.querySelector('[data-act="upload"]')
+      return !upload || upload.hidden || upload.disabled
+    })()`))
+  }
+
   /* ───────────── 2. 导入 GLB（毫米单位） ───────────── */
   console.log('\n── 2. 导入 GLB（test-room.glb，毫米）')
   await evaluate(`window.__tour.loadUrl('models/test-room.glb')`, { awaitPromise: false })
@@ -370,12 +300,18 @@ async function main() {
   check('zip 内文件数正确', z.contained === 2)
   check('zip 路径同样完成单位归一', Math.abs(z.autoScale - 0.001) < 1e-9)
 
+  if (pages) {
+    // 仅做静态浏览。禁止向纯静态发布包发送上传请求。
+    summarize()
+    await testNoWebGL()
+    return
+  }
+
   /* ───────────── 4. 本地文件路径（File 对象） ───────────── */
   console.log('\n── 4. 拖入本地文件（FileReader 路径）')
   await evaluate(`(async () => {
     const buf = await (await fetch('models/test-room.glb')).arrayBuffer()
     const f = new File([buf], '我的房子.glb')
-    window.__tour._lastFile = f
     window.__tour.loadFiles([f])
     return true
   })()`)
@@ -421,7 +357,8 @@ async function main() {
   check('窗户挡住（窗台墙）(z > 0.3)', plDoor.win[1] > 0.3, `z=${plDoor.win[1].toFixed(2)}`)
 
   /* ───────────── 6. 分享链接 round-trip ───────────── */
-  console.log('\n── 6. 户型分享链接')
+  console.log('\n── 6. 标定与户型分享链接')
+  await testCalibration()
   const share = await evaluate(`(() => {
     const t = window.__tour
     t.plan.walls = [{ ax: 0, az: 0, bx: 280, bz: 0, t: 7, openings: [{ type: 'door', c: 140, w: 50 }] }, { ax: 280, az: 0, bx: 280, bz: 224, t: 7, openings: [] }]
@@ -438,20 +375,104 @@ async function main() {
   console.log('\n── 7. 服务器接口')
   const list = await evaluate(`fetch('/_models').then(r => r.json())`)
   check('/_models 列出了测试模型', list.models.some((m) => m.name === 'test-room.glb'), list.models.map((m) => m.name).join(', '))
+  check('列表忽略配套贴图', !list.models.some(m => m.name === 'texture.png'))
+  const uploadName = 'e2e-' + randomUUID() + '.glb'
   const up = await evaluate(`(async () => {
     const r = await fetch('/_upload?name=' + encodeURIComponent('../evil.glb'), { method: 'POST', body: new Blob([new Uint8Array(8)]) })
-    const r2 = await fetch('/_upload?name=' + encodeURIComponent('e2e-upload.glb'), { method: 'POST', body: await (await fetch('models/test-room.glb')).blob() })
+    const r2 = await fetch('/_upload?name=' + encodeURIComponent(${JSON.stringify(uploadName)}), { method: 'POST', body: await (await fetch('models/test-room.glb')).blob() })
     const j = await r2.json()
     const r3 = await fetch('/_upload?name=notes.exe', { method: 'POST', body: new Blob([new Uint8Array(8)]) })
-    return { traversal: r.status, ok: r2.status, url: j.url, badExt: r3.status }
+    const dup = await fetch('/_upload?name=' + encodeURIComponent(${JSON.stringify(uploadName)}), {
+      method: 'POST', body: new Blob([new Uint8Array(8)])
+    })
+    const saved = await (await fetch(j.url)).arrayBuffer()
+    const source = await (await fetch('models/test-room.glb')).arrayBuffer()
+    const bytes = new Uint8Array(source)
+    const unchanged = saved.byteLength === bytes.length && new Uint8Array(saved).every((v, i) => v === bytes[i])
+    return { traversal: r.status, ok: r2.status, url: j.url, badExt: r3.status, duplicate: dup.status, unchanged }
   })()`)
   check('上传拒绝路径穿越', up.traversal === 400, `status=${up.traversal}`)
   check('上传拒绝不支持的扩展名', up.badExt === 400, `status=${up.badExt}`)
-  check('正常上传成功', up.ok === 200 && up.url === 'models/e2e-upload.glb', `status=${up.ok} url=${up.url}`)
+  check('正常上传成功', up.ok === 200 && up.url === 'models/' + uploadName, `status=${up.ok} url=${up.url}`)
+  check('拒绝覆盖已有模型且保留原文件', up.duplicate === 409 && up.unchanged, `status=${up.duplicate}`)
   const range = await evaluate(`fetch('models/test-room.glb', { headers: { Range: 'bytes=0-99' } }).then(r => ({ status: r.status, len: r.headers.get('content-length'), cr: r.headers.get('content-range') }))`)
   check('Range 请求返回 206', range.status === 206 && range.len === '100', JSON.stringify(range))
 
-  /* ───────────── 汇总 ───────────── */
+  summarize()
+}
+
+async function testKeyboardAndMap() {
+  // 用真实的按键事件检测空格是否被漫游控制误吞、Esc 是否把焦点还给打开者。
+  await evaluate(`document.querySelector('[data-act="menu"]').focus()`)
+  for (const type of ['keyDown', 'keyUp']) {
+    await send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
+  }
+  const opened = await evaluate(`!document.getElementById('menu').hidden`)
+  check('聚焦设置按钮时空格打开面板', opened)
+  if (!opened) await evaluate(`document.querySelector('[data-act="menu"]').click()`)
+  await evaluate(`document.getElementById('s-speed').focus()`)
+  for (const type of ['keyDown', 'keyUp']) {
+    await send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  }
+  check('滑块聚焦时 Esc 关闭设置并还原焦点', await evaluate(`
+    document.getElementById('menu').hidden && document.activeElement.dataset.act === 'menu'
+  `))
+  check('Shift 点击小地图只缩放，不改变坐标', await evaluate(`(() => {
+    const p = window.__tour.player.position
+    const before = p.clone()
+    const map = document.getElementById('minimap')
+    const r = map.getBoundingClientRect()
+    const click = () => map.dispatchEvent(new MouseEvent('click', {
+      shiftKey: true, bubbles: true, clientX: r.left + r.width * 0.3, clientY: r.top + r.height * 0.7
+    }))
+    click()
+    const ok = document.getElementById('minimap-wrap').classList.contains('big') && p.equals(before)
+    click()
+    return ok && p.equals(before)
+  })()`))
+}
+
+async function testCalibration() {
+  const result = await evaluate(`(() => {
+    const t = window.__tour, pe = t.plan
+    t.openPlanEditor()
+    pe.walls = [{ ax: 0, az: 0, bx: 336, bz: 0, t: 0.12 * 56, openings: [] }]
+    pe.calib = { a: { x: 0, z: 0 }, b: { x: 336, z: 0 } }
+    document.getElementById('pe-calb').value = '3'
+    document.querySelector('[data-pe="calib-apply"]').click()
+    const [w] = pe.toWalls()
+    const span = pe.walls[0].bx - pe.walls[0].ax
+    document.querySelector('[data-pe="undo"]').click()
+    const restored = pe.ppm === 56 && pe.walls[0].bx === 336
+    t.closePlanEditor()
+    return { span, meters: w.bx - w.ax, restored }
+  })()`)
+  check('标定按钮保留 336px 描线并正确换算为 3m', result.span === 336 && result.meters === 3, JSON.stringify(result))
+  check('撤销同时还原标定比例和原始描线', result.restored)
+}
+
+// 结束正常路径检查后在新页面模拟 WebGL2 不可用。这里预期 Three 会报告上下文失败。
+async function testNoWebGL() {
+  console.log('\n── 4. 禁用 WebGL 后的提示和恢复')
+  const { identifier } = await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `const get = HTMLCanvasElement.prototype.getContext
+      HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+        return type.includes('webgl') ? null : get.call(this, type, ...args)
+      }`,
+  })
+  await send('Page.navigate', { url: BASE + '/?s=1&test=no-webgl' })
+  await waitFor(`document.getElementById('startup-error')?.getClientRects().length`, 60000, 'WebGL 失败提示')
+  check('WebGL 不可用时给出原因和重试入口', await evaluate(`(() => {
+    const error = document.getElementById('startup-error')
+    return /WebGL/i.test(error.innerText) && !!document.getElementById('startup-retry')?.getClientRects().length
+  })()`))
+  await send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+  await evaluate(`document.getElementById('startup-retry').click()`)
+  await waitFor('window.__tour?.ready && window.__tour?.current?.kind === "sample"', 90000, '重试进入样板间')
+  check('恢复 WebGL 后可重试打开样板间', true)
+}
+
+function summarize() {
   const realErrors = errors.filter((e) => !/ResizeObserver|GPU stall/.test(e))
   const realConsole = consoleErrors.filter((e) => !/GPU stall|THREE\.WebGLRenderer: Context Lost|Fontconfig/.test(e))
   check('页面没有未捕获异常', realErrors.length === 0, realErrors.slice(0, 3).join(' | '))
@@ -460,21 +481,24 @@ async function main() {
     console.log('\nconsole 输出（含 warning）:')
     for (const c of realConsole.slice(0, 12)) console.log('   ' + c.slice(0, 220))
   }
-
-  console.log(`\n${passes} passed, ${fails} failed`)
 }
 
-main()
-  .catch((e) => {
-    console.error('\nE2E 中断:', e.message)
-    if (errors.length) console.error('页面异常:', errors.slice(0, 5))
-    fails++
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, async () => {
+    try { await runtime.close() } finally { process.exit(1) }
   })
-  .finally(() => {
-    try {
-      fs.rmSync('models/e2e-upload.glb', { force: true })
-    } catch {}
-    stopServer()
-    if (!KEEP) chrome.kill()
-    process.exit(fails ? 1 : 0)
-  })
+}
+
+try {
+  await main()
+} catch (e) {
+  console.error('\nE2E 中断:', e.message)
+  if (errors.length) console.error('页面异常:', errors.slice(0, 5))
+  if (consoleErrors.length) console.error('浏览器日志:', consoleErrors.slice(-5))
+  fails++
+} finally {
+  ws?.close()
+  await runtime.close()
+  console.log(`\n${passes} passed, ${fails} failed`)
+  process.exitCode = fails ? 1 : 0
+}

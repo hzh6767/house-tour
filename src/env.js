@@ -57,10 +57,11 @@ export class Environment {
     this.pmrem = pmrem
   }
 
-  buildSky() {
+  buildSky(cameraFar = 900) {
     if (this.sky) return
     const tex = skyGradientTexture()
-    const geo = new THREE.SphereGeometry(1400, 32, 24)
+    // 以相机为中心，半径必须小于远裁剪面，否则天空正中会露出黑色背景。
+    const geo = new THREE.SphereGeometry(cameraFar * 0.95, 32, 24)
     const mat = new THREE.MeshBasicMaterial({
       map: tex,
       side: THREE.BackSide,
@@ -75,7 +76,7 @@ export class Environment {
   }
 
   /** 让阳光尽量罩住整栋房子，阴影才不会有明显的截断 */
-  fitToBounds(box, { shadow = true } = {}) {
+  fitToBounds(box, { shadow = this.sun.castShadow } = {}) {
     if (box.isEmpty()) return
     const size = box.getSize(new THREE.Vector3())
     const center = box.getCenter(new THREE.Vector3())
@@ -98,22 +99,20 @@ export class Environment {
     this.hemi.position.set(center.x, box.max.y + 4, center.z)
     this.ambient.position.set(center.x, box.max.y, center.z)
 
-    if (this.sky) this.sky.position.set(center.x, box.min.y, center.z)
     return this
   }
 
-  setQuality(level) {
+  setQuality(level, allowShadows = true) {
     this._quality = level
+    this.sun.castShadow = allowShadows && level >= 2
+    this.renderer.shadowMap.enabled = this.sun.castShadow
     if (level <= 1) {
-      this.sun.castShadow = false
       this.sun.shadow.mapSize.set(1024, 1024)
       this.scene.environmentIntensity = 0.7
     } else if (level === 2) {
-      this.sun.castShadow = true
       this.sun.shadow.mapSize.set(1024, 1024)
       this.scene.environmentIntensity = 0.85
     } else {
-      this.sun.castShadow = true
       this.sun.shadow.mapSize.set(2048, 2048)
       this.scene.environmentIntensity = 1.0
     }
@@ -151,7 +150,8 @@ export class Environment {
         this.ground.position.y = y
         return this.ground
       }
-      this.scene.remove(this.ground)
+      // 装载房间后它的父级是 sceneRoot，不一定还是顶层 scene。
+      this.ground.removeFromParent()
       this.ground.geometry.dispose()
       this.ground = null
     }
@@ -162,6 +162,7 @@ export class Environment {
     mesh.position.y = y
     mesh.receiveShadow = true
     mesh.name = 'outdoor-ground'
+    mesh.userData.isOutdoorGround = true
     mesh.userData.radius = radius
     this.ground = mesh
     this.groundMat = mat
@@ -190,7 +191,7 @@ export class Environment {
       this.skyMat.dispose()
     }
     if (this.ground) {
-      this.scene.remove(this.ground)
+      this.ground.removeFromParent()
       this.ground.geometry.dispose()
       this.groundMat.dispose()
     }

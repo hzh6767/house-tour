@@ -20,7 +20,8 @@ export class Minimap {
 
   _bind() {
     this.canvas.addEventListener('click', (e) => {
-      if (!this.plan || !this.onPick) return
+      // Shift 单击只切换缩放，不应同时触发传送。
+      if (e.shiftKey || !this.plan || !this.onPick) return
       const r = this.canvas.getBoundingClientRect()
       const p = this.screenToWorld(e.clientX - r.left, e.clientY - r.top)
       if (p) this.onPick(p)
@@ -96,7 +97,8 @@ export class Minimap {
       return
     }
 
-    const rot = this.rotateWithPlayer || opts.rotate ? -yaw - Math.PI / 2 : 0
+    // 相机方向是 (-sin(yaw), -cos(yaw))，正转 yaw 后恰好指向屏幕上方。
+    const rot = this.rotateWithPlayer || opts.rotate ? yaw : 0
     this._rotUsed = rot
     if (!this._view || this._view.w !== w || this._view.h !== h) this._computeView(w, h)
 
@@ -139,7 +141,7 @@ export class Minimap {
     // 指北针
     ctx.save()
     ctx.translate(w - 20, 20)
-    ctx.rotate(-rot)
+    ctx.rotate(rot)
     ctx.fillStyle = 'rgba(255,255,255,0.65)'
     ctx.beginPath()
     ctx.moveTo(0, -8)

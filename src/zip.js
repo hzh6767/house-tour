@@ -133,8 +133,8 @@ export async function unzip(file) {
     if (totalOut > MAX_TOTAL_BYTES) {
       throw new Error(`压缩包解压后超过 ${Math.round(MAX_TOTAL_BYTES / 1048576)} MB，请拆分后再导入`)
     }
-    // 统一路径分隔符，去掉开头的 ./ 和目录前缀
-    const key = e.name.replace(/\\/g, '/').replace(/^\.\//, '')
+    const key = normalizePath(e.name)
+    if (out.has(key)) throw new Error('压缩包里有重名文件：' + key)
     out.set(key, { blob: new Blob([bytes]), size: bytes.byteLength })
   }
 
@@ -142,95 +142,94 @@ export async function unzip(file) {
   return out
 }
 
-/**
- * 把虚拟文件表变成 loader 能用的 URL 映射。
- * 返回 { manager, urls, revoke }，用完记得 revoke()。
- */
+// 本地文件与 ZIP 共用逻辑路径，不把它们拼成当前页面下的网络地址。
+export function normalizePath(path) {
+  const stack = []
+  for (const segment of String(path).replace(/\\/g, '/').split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') stack.pop()
+    else stack.push(segment)
+  }
+  return stack.join('/')
+}
+
+function decodePath(path) {
+  try { return decodeURIComponent(path) } catch { return path }
+}
+
 export function virtualFS(files, THREE) {
-  const urls = new Map() // 规范化路径 → blob url
-  const created = []
-
-  for (const [path, f] of files) {
-    const u = URL.createObjectURL(f.blob)
-    urls.set(normalize(path), u)
-    created.push(u)
+  const urls = new Map()
+  const byName = new Map()
+  const byPath = new Map()
+  function index(map, key, path) {
+    // 空值表示有多个匹配；禁止悄悄拿错贴图。
+    map.set(key, map.has(key) ? null : path)
+  }
+  for (const path of files.keys()) {
+    const key = normalizePath(path).toLowerCase()
+    index(byPath, key, path)
+    index(byName, key.split('/').pop(), path)
   }
 
-  function normalize(p) {
-    return String(p).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '')
+  function find(path) {
+    const raw = normalizePath(path)
+    if (files.has(raw)) return raw
+    const decoded = normalizePath(decodePath(String(path).split(/[?#]/)[0]))
+    if (files.has(decoded)) return decoded
+    const key = decoded.toLowerCase()
+    const found = byPath.has(key) ? byPath.get(key) : byName.get(key.split('/').pop())
+    if (found === null) throw new Error('存在多个同名资源，请保留原目录并用 ZIP 导入：' + raw)
+    return found
   }
 
-  // 相对路径也要能命中：把「入口文件所在目录 + 相对路径」逐级化简
   function resolve(basePath, target) {
-    const baseDir = normalize(basePath).split('/').slice(0, -1)
-    const parts = normalize(target).split('/')
-    const stack = [...baseDir]
-    for (const seg of parts) {
-      if (!seg || seg === '.') continue
-      if (seg === '..') {
-        if (stack.length > 0) stack.pop()
-      } else {
-        stack.push(seg)
-      }
-    }
-    return stack.join('/')
+    const dir = basePath.slice(0, basePath.lastIndexOf('/') + 1)
+    return find(/^[\\/]/.test(target) ? target : dir + target)
+  }
+
+  // 只为真正引用的资源分配 URL。主模型直接读取字节，不再复制一份。
+  function urlFor(path) {
+    const key = find(path)
+    if (!key) return null
+    if (!urls.has(key)) urls.set(key, URL.createObjectURL(files.get(key).blob))
+    return urls.get(key)
   }
 
   const manager = new THREE.LoadingManager()
   manager.setURLModifier((url) => {
-    if (url.startsWith('blob:') || url.startsWith('data:')) return url
-    const clean = url.replace(/^https?:\/\/[^/]+\//, '')
-    const dec = (() => {
-      try {
-        return decodeURIComponent(clean)
-      } catch {
-        return clean
-      }
-    })()
-    if (urls.has(dec)) return urls.get(dec)
-    const base = dec.split('/').pop()
-    // 退一步：只按文件名匹配（贴图常常被放在别的子目录）
-    for (const [k, v] of urls) {
-      if (k === base || k.endsWith('/' + base)) return v
-    }
-    return url
+    if (/^(blob|data):/i.test(url)) return url
+    const local = urlFor(url.replace(/^https?:\/\/[^/]+\//i, ''))
+    if (!local) throw new Error('缺少模型配套文件，请一起选择或打包 ZIP：' + url)
+    return local
   })
 
   return {
-    manager,
-    urls,
-    resolve,
-    urlFor(p) {
-      return urls.get(normalize(p)) || null
-    },
+    manager, urls, resolve, urlFor,
     revoke() {
-      for (const u of created) URL.revokeObjectURL(u)
-      created.length = 0
+      for (const url of urls.values()) URL.revokeObjectURL(url)
+      urls.clear()
     },
   }
 }
 
-/**
- * 在压缩包里挑出应当作为入口的模型文件，并返回它所在的目录
- */
-export function pickEntry(files) {
-  const paths = [...files.keys()]
-  const order = ['.glb', '.gltf', '.dae', '.fbx', '.obj', '.ply', '.stl', '.3mf']
-  for (const ext of order) {
-    const hit = paths.filter((p) => p.toLowerCase().endsWith(ext))
-    if (!hit.length) continue
-    // 优先挑名字里带 house/户型/scene 之类，其次挑路径最浅的
-    hit.sort((a, b) => {
-      const score = (p) => {
-        const n = p.toLowerCase()
-        let s = n.split('/').length
-        if (/(house|room|apartment|scene|model|户型|模型|房子)/.test(n)) s -= 2
-        if (/(tree|light|camera|prop|家具|杂项)/.test(n)) s += 1
-        return s
-      }
-      return score(a) - score(b)
-    })
-    return hit[0]
+export const MODEL_EXT = ['.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.dae', '.3mf']
+
+// 不分格式排序：根目录的 house.obj 比 props/chair.glb 更可能是主模型。
+// 分数仅影响推荐顺序；界面在多个候选时仍让用户明确选择。
+export function modelEntries(files) {
+  const score = (path) => {
+    const parts = path.toLowerCase().split('/')
+    const name = parts.pop()
+    let n = parts.length
+    if (/(house|room|apartment|scene|model|户型|模型|房子)/.test(name)) n -= 2
+    if (/(tree|light|camera|prop|家具|杂项)/.test(path.toLowerCase())) n += 1
+    return n
   }
-  return null
+  return [...files.keys()]
+    .filter((path) => !/(^|\/)(__MACOSX\/|\._)/.test(path) && MODEL_EXT.some((ext) => path.toLowerCase().endsWith(ext)))
+    .sort((a, b) => score(a) - score(b) || a.localeCompare(b, 'zh-CN'))
+}
+
+export function pickEntry(files) {
+  return modelEntries(files)[0] ?? null
 }

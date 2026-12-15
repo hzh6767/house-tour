@@ -27,6 +27,8 @@ export function hasBVH() {
 const _v1 = new THREE.Vector3()
 const _v2 = new THREE.Vector3()
 const _dir = new THREE.Vector3()
+const _normalMatrix = new THREE.Matrix3()
+const _instance = new THREE.Matrix4()
 
 export class CollisionWorld {
   constructor() {
@@ -138,6 +140,66 @@ export class CollisionWorld {
     _v1.set(x, fromY, z)
     const hit = this.castFirst(_v1, _v2.set(0, 1, 0), maxUp)
     return hit ? hit.point.y : null
+  }
+
+  /** 仅在选择出生点时找整列交点。全屋可能是一个带屋顶的 GLB 网格。 */
+  standingFloorAt(x, z, box, height) {
+    const ray = this.raycaster
+    ray.set(_v1.set(x, box.max.y + 0.1, z), this.down)
+    ray.firstHitOnly = false
+    ray.far = box.max.y - box.min.y + 0.2
+    const hits = ray.intersectObjects(this.meshes, false)
+    let result = null
+    let above = Infinity
+    for (const hit of hits) {
+      const mesh = hit.object
+      if (mesh.userData.isOutdoorGround) continue
+      const y = hit.point.y
+      const clearance = above - y
+      above = y
+      // 地板的下层薄板、家具下方和屋面均不能作为首选站立面。
+      if (mesh.userData.isCeiling || clearance < height - 0.001) continue
+      if (box.max.y - box.min.y >= height && box.max.y - y < height - 0.001) continue
+      if (hit.face) {
+        let matrix = mesh.matrixWorld
+        if (hit.instanceId !== undefined && mesh.isInstancedMesh) {
+          mesh.getMatrixAt(hit.instanceId, _instance)
+          matrix = _instance.premultiply(matrix)
+        }
+        const normal = _v2.copy(hit.face.normal).applyNormalMatrix(_normalMatrix.getNormalMatrix(matrix))
+        if (normal.y < 0.5) continue
+      }
+      // 反向射线还可发现从上方射线不可见的单面天花板。
+      if (this.ceilingAt(x, z, y + 0.005, height - 0.006) === null) result = y
+    }
+    return result
+  }
+
+  findSpawn(box, radius, height, preferred = null) {
+    const center = box.getCenter(new THREE.Vector3())
+    if (this.empty) return new THREE.Vector3(center.x, box.min.y, center.z)
+    if (preferred) {
+      const y = this.standingFloorAt(preferred.x, preferred.z, box, height)
+      if (y !== null) return new THREE.Vector3(preferred.x, y, preferred.z)
+    }
+
+    // 各轴按自身长度采样；狭长房间的候选点不能越过外墙落到院子。
+    const insetX = Math.max(0, (box.max.x - box.min.x) * 0.5 - radius)
+    const insetZ = Math.max(0, (box.max.z - box.min.z) * 0.5 - radius)
+    let best = null
+    const sample = (dx, dz) => {
+      const x = center.x + dx * insetX
+      const z = center.z + dz * insetZ
+      const y = this.standingFloorAt(x, z, box, height)
+      if (y !== null && (!best || y < best.y - 0.001)) best = new THREE.Vector3(x, y, z)
+    }
+    sample(0, 0)
+    for (const r of [0.5, 0.85]) {
+      for (const [x, z] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+        sample(x * r, z * r)
+      }
+    }
+    return best || new THREE.Vector3(center.x, box.min.y, center.z)
   }
 
   /**

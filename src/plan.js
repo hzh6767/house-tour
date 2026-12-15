@@ -2,11 +2,40 @@
 // 数据模型（像素坐标）：
 //   walls: [{ ax, az, bx, bz, t, openings: [{ type, c, w, sill?, head? }] }]
 //   t / c / w 都是像素；生成时统一除以 ppm 变米。
-import { $, $$, toast, clamp, b64encode, b64decode, isTouch } from './util.js'
+import { $, $$, toast, clamp, b64encode } from './util.js'
 import { sampleAsPixels } from './sample.js'
 
 const DEFAULT_PPM = 56 // 每米像素，用户标定后会改
 const MIN_WALL_PX = 12
+const MIN_PPM = 1
+const MAX_PPM = 5000
+
+// 只合并相接且共线的墙；不能把方向不同的斜墙吸成水平或竖直。
+// 全程在墙本身的一维坐标系内计算，反向画的门窗也要留在原位。
+function mergePair(a, b) {
+  if (Math.abs((a.t ?? 0) - (b.t ?? 0)) > 1e-6) return null
+  const dx = a.bx - a.ax, dz = a.bz - a.az
+  const ex = b.bx - b.ax, ez = b.bz - b.az
+  const len = Math.hypot(dx, dz), other = Math.hypot(ex, ez)
+  if (len < 1e-6 || other < 1e-6) return null
+  const ux = dx / len, uz = dz / len
+  if (Math.abs(ux * ez - uz * ex) > 1e-6 * other) return null
+  if (Math.abs(ux * (b.az - a.az) - uz * (b.ax - a.ax)) > 1e-6) return null
+
+  const start = (b.ax - a.ax) * ux + (b.az - a.az) * uz
+  const direction = (ux * ex + uz * ez) < 0 ? -1 : 1
+  const end = start + direction * other
+  if (Math.min(Math.abs(start), Math.abs(end), Math.abs(start - len), Math.abs(end - len)) >= 2) return null
+  const lo = Math.min(0, start, end), hi = Math.max(len, start, end)
+  const openings = [
+    ...(a.openings ?? []).map(o => ({ ...o, c: o.c - lo })),
+    ...(b.openings ?? []).map(o => ({ ...o, c: start + direction * o.c - lo })),
+  ].sort((p, q) => p.c - q.c)
+  return {
+    ...a, ax: a.ax + lo * ux, az: a.az + lo * uz,
+    bx: a.ax + hi * ux, bz: a.az + hi * uz, openings,
+  }
+}
 
 export class PlanEditor {
   constructor(app) {
@@ -23,7 +52,7 @@ export class PlanEditor {
     this.snapTol = 14 // 像素
     this.ppm = DEFAULT_PPM
     this.calibrated = false
-    this.calib = null // { a:{x,z}, b:{x,z}, meters }
+    this.calib = null // { a:{x,z}, b:{x,z} }
     this.image = null
     this.imgScale = 1
     this.imgOffset = { x: 0, z: 0 }
@@ -103,8 +132,9 @@ export class PlanEditor {
       }
 
       if (this.tool === 'calibrate') {
-        if (!this.calib) this.calib = { a: p, b: null, meters: 3 }
-        else if (!this.calib.b) this.calib.b = p
+        // 点第三处可直接重选，尤其是在两点离得太近时。
+        if (!this.calib || this.calib.b) this.calib = { a: p, b: null }
+        else this.calib.b = p
         this.draw()
         return
       }
@@ -176,7 +206,7 @@ export class PlanEditor {
         const len = Math.hypot(this.pending.bx - this.pending.ax, this.pending.bz - this.pending.az)
         if (len >= MIN_WALL_PX) {
           // 正交吸附的收尾
-          const t = clamp(this.wallThickness, 4, 60)
+          const t = this.wallThickness // 以米为准，像素范围会随标定变化
           this.push()
           this.walls.push({
             ax: this.pending.ax,
@@ -294,94 +324,71 @@ export class PlanEditor {
 
   /** 同一条线上的墙段合并，避免描线时碎成很多小段 */
   mergeCollinear() {
-    const eps = 0.5
     const out = []
-    const used = new Array(this.walls.length).fill(false)
-    const norm = (w) => {
-      const horizontal = Math.abs(w.bz - w.az) < Math.abs(w.bx - w.ax)
-      return { horizontal, key: horizontal ? Math.round(w.az / 2) * 2 : Math.round(w.ax / 2) * 2 }
-    }
-    // opening.c 是「从 A 端沿墙量过去的距离」，属于每段墙自己的相对坐标系。
-    // 合并后 A 会挪到新的最小端，所以必须先把每个洞还原成绝对坐标，再按新 A 重新投影，
-    // 否则门窗会整体串位（甚至被裁掉）。
-    const absOf = (w, o, horiz) => {
-      const len = Math.hypot(w.bx - w.ax, w.bz - w.az) || 1
-      const ux = (w.bx - w.ax) / len
-      const uz = (w.bz - w.az) / len
-      return horiz ? w.ax + o.c * ux : w.az + o.c * uz
-    }
-    const rebaseOpenings = (horiz, a, b, base, span) => {
-      const merged = []
-      for (const w of [a, b]) {
-        for (const o of w.openings || []) {
-          const c = absOf(w, o, horiz) - base
-          if (c >= 0 && c <= span) merged.push({ ...o, c })
-        }
+    for (let cur of this.walls) {
+      // 新段可能接通两段此前互不相邻的墙。合并后重新检查前面的候选。
+      for (let i = out.length - 1; i >= 0; i--) {
+        const merged = mergePair(out[i], cur)
+        if (!merged) continue
+        cur = merged
+        out.splice(i, 1)
+        i = out.length
       }
-      merged.sort((x, y) => x.c - y.c)
-      return merged
-    }
-    for (let i = 0; i < this.walls.length; i++) {
-      if (used[i]) continue
-      let cur = { ...this.walls[i] }
-      const { horizontal, key } = norm(cur)
-      for (let j = i + 1; j < this.walls.length; j++) {
-        if (used[j]) continue
-        const o = this.walls[j]
-        const n2 = norm(o)
-        if (n2.horizontal !== horizontal || Math.abs(n2.key - key) > eps) continue
-        if (Math.abs((o.t || 10) - (cur.t || 10)) > eps) continue
-        // 只在端点相接时合并
-        const ends = [
-          [cur.ax, cur.az],
-          [cur.bx, cur.bz],
-        ]
-        const oends = [
-          [o.ax, o.az],
-          [o.bx, o.bz],
-        ]
-        const touch = ends.some(([x1, z1]) =>
-          oends.some(([x2, z2]) => Math.hypot(x1 - x2, z1 - z2) < eps * 4)
-        )
-        if (!touch) continue
-        if (horizontal) {
-          const xs = [cur.ax, cur.bx, o.ax, o.bx]
-          const nax = Math.min(...xs)
-          const nbx = Math.max(...xs)
-          const merged = rebaseOpenings(true, cur, o, nax, nbx - nax)
-          cur = { ...cur, ax: nax, bx: nbx, az: key, bz: key, openings: merged }
-        } else {
-          const zs = [cur.az, cur.bz, o.az, o.bz]
-          const naz = Math.min(...zs)
-          const nbz = Math.max(...zs)
-          const merged = rebaseOpenings(false, cur, o, naz, nbz - naz)
-          cur = { ...cur, az: naz, bz: nbz, ax: key, bx: key, openings: merged }
-        }
-        used[j] = true
-      }
-      used[i] = true
       out.push(cur)
     }
     this.walls = out
   }
 
+  /** 只改变像素和米的换算关系，不移动底图上的描线和洞口中心。 */
+  calibrate(ppm) {
+    if (!Number.isFinite(ppm) || ppm < MIN_PPM || ppm > MAX_PPM) {
+      throw new RangeError('比例尺超出范围，请检查标定距离（1–5000 像素/米）')
+    }
+    this.push()
+    const ratio = ppm / this.ppm
+    for (const w of this.walls) {
+      w.t = (w.t ?? this.wallThickness) * ratio
+      for (const o of w.openings ?? []) o.w *= ratio
+    }
+    // 即使还没有墙，下一笔的默认墙厚和门宽也必须保持相同米数。
+    this.wallThickness *= ratio
+    this.doorWidth *= ratio
+    this.ppm = ppm
+    this.calibrated = true
+    this.setTool('wall')
+    this._changed()
+  }
+
   push() {
-    this.history.push(JSON.stringify(this.walls))
+    const { walls, ppm, calibrated, wallThickness, doorWidth, wallHeight } = this
+    this.history.push(JSON.stringify({ walls, ppm, calibrated, wallThickness, doorWidth, wallHeight }))
     if (this.history.length > 60) this.history.shift()
   }
 
   undo() {
     const s = this.history.pop()
     if (!s) return
-    try {
-      this.walls = JSON.parse(s)
-    } catch {
-      /* 忽略坏数据 */
-    }
+    Object.assign(this, JSON.parse(s))
+    this.pending = this._drag = this.calib = null
+    this.hoverWall = null
     this._changed()
   }
 
+  syncControls() {
+    for (const [id, value] of [
+      ['pe-h', this.wallHeight],
+      ['pe-t', this.wallThickness / this.ppm],
+      ['pe-d', this.doorWidth / this.ppm],
+    ]) {
+      const input = $('#' + id)
+      if (input) input.value = String(value)
+      const label = $('#' + id + 'v')
+      if (label) label.textContent = value.toFixed(2)
+    }
+  }
+
   _changed() {
+    this.syncControls()
     this.updateStats()
     this.onChange?.(this.stats())
     this.draw()
@@ -390,7 +397,10 @@ export class PlanEditor {
   setTool(t) {
     this.tool = t
     if (t !== 'calibrate') this.calib = null
-    $$('.tool').forEach((b) => b.classList.toggle('on', b.dataset.tool === t))
+    $$('[data-tool]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.tool === t)
+      b.setAttribute('aria-pressed', String(b.dataset.tool === t))
+    })
     this.canvas.style.cursor = t === 'pan' ? 'grab' : t === 'erase' ? 'not-allowed' : 'crosshair'
     this.updateHud()
     this.draw()
@@ -474,7 +484,8 @@ export class PlanEditor {
 
     // 标定
     if (this.calib) {
-      const { a, b, meters } = this.calib
+      const { a, b } = this.calib
+      const meters = Number($('#pe-calb').value)
       ctx.strokeStyle = '#ffb648'
       ctx.lineWidth = 2
       ctx.setLineDash([5, 5])
@@ -484,7 +495,9 @@ export class PlanEditor {
         this._dot(ctx, b.x, b.z, '#ffb648')
         const px = Math.hypot(b.x - a.x, b.z - a.z)
         const [mx, my] = this.toScreen((a.x + b.x) / 2, (a.z + b.z) / 2)
-        this._label(ctx, mx, my - 18, `这段 ${meters} m → ${(px / meters).toFixed(1)} px/m`)
+        this._label(ctx, mx, my - 18, meters > 0
+          ? `这段 ${meters} m → ${(px / meters).toFixed(1)} px/m`
+          : '请填写实际距离')
       }
       ctx.setLineDash([])
     }
@@ -639,7 +652,7 @@ export class PlanEditor {
       door: '在墙上点一下开一个门洞 · Ctrl+Z 撤销',
       erase: '点墙上任意位置删除整段墙',
       pan: '拖动平移 · 滚轮缩放',
-      calibrate: '点两处已知距离，然后在右侧填入实际米数',
+      calibrate: '点两处已知距离，然后在侧栏填入实际米数',
     }
     el.textContent = tips[this.tool] || ''
   }
@@ -676,19 +689,22 @@ export class PlanEditor {
 
   /** 存成可分享的紧凑结构 */
   serialize() {
+    // 取整到 1 px 会明显改变低分辨率图纸上的墙厚和门宽。
+    const px = n => Math.round(n * 1000) / 1000
     return {
       v: 1,
-      ppm: Math.round(this.ppm * 100) / 100,
-      t: Math.round(this.wallThickness * 100) / 100,
+      ppm: this.ppm,
+      t: px(this.wallThickness),
+      d: px(this.doorWidth),
       h: this.wallHeight,
       walls: this.walls.map((w) => ({
-        a: [Math.round(w.ax), Math.round(w.az)],
-        b: [Math.round(w.bx), Math.round(w.bz)],
-        t: Math.round(w.t || this.wallThickness),
+        a: [px(w.ax), px(w.az)],
+        b: [px(w.bx), px(w.bz)],
+        t: px(w.t ?? this.wallThickness),
         o: (w.openings || []).map((o) => ({
           y: o.type === 'window' ? 1 : 0,
-          c: Math.round(o.c),
-          w: Math.round(o.w),
+          c: px(o.c),
+          w: px(o.w),
           s: o.sill,
           h: o.head,
         })),
@@ -714,8 +730,9 @@ export class PlanEditor {
     const MAX_WALLS = 5000
     const MAX_OPENINGS = 64
 
-    const ppm = num(o.ppm, 1, 5000) ?? DEFAULT_PPM
-    const wallThickness = num(o.t, 1, 200) ?? 0.12 * ppm
+    const ppm = num(o.ppm, MIN_PPM, MAX_PPM) ?? DEFAULT_PPM
+    const wallThickness = num(o.t, 0.06 * ppm, 0.5 * ppm) ?? 0.12 * ppm
+    const doorWidth = num(o.d, 0.6 * ppm, 2.4 * ppm) ?? 0.9 * ppm
     const wallHeight = num(o.h, 1.5, 6) ?? 2.8
 
     const walls = []
@@ -734,7 +751,7 @@ export class PlanEditor {
       for (const x of Array.isArray(w.o) ? w.o.slice(0, MAX_OPENINGS) : []) {
         if (!x) continue
         const c = num(x.c, 0, len)
-        const ow = num(x.w, 1, len)
+        const ow = num(x.w, 0.01, len)
         if (c === null || ow === null) continue
         openings.push({
           type: x.y ? 'window' : 'door',
@@ -744,10 +761,21 @@ export class PlanEditor {
           head: num(x.h, 0.5, 6) ?? undefined,
         })
       }
-      walls.push({ ax, az, bx, bz, t: num(w.t, 1, 200) ?? wallThickness, openings })
+      walls.push({ ax, az, bx, bz, t: num(w.t, 0.06 * ppm, 0.5 * ppm) ?? wallThickness, openings })
     }
 
-    return { ppm, wallThickness, wallHeight, walls }
+    return { ppm, wallThickness, doorWidth, wallHeight, walls }
+  }
+
+  /** 将 deserialize 校验过的户型装入编辑器；分享链接打开时画布可能仍处于隐藏状态。 */
+  restore({ ppm, wallThickness, doorWidth = 0.9 * ppm, wallHeight, walls }) {
+    this.ppm = ppm
+    this.wallThickness = wallThickness
+    this.doorWidth = doorWidth
+    this.wallHeight = wallHeight
+    this.calibrated = true
+    this.image = this.calib = this.pending = this._drag = this.hoverWall = null
+    this.loadWalls(walls)
   }
 
   /** 生成分享用字符串（含图片会很大，所以只存墙） */
@@ -756,10 +784,10 @@ export class PlanEditor {
   }
 
   loadDemo() {
-    this.ppm = DEFAULT_PPM
-    this.calibrated = true
-    this.wallThickness = 0.14 * DEFAULT_PPM
-    this.loadWalls(sampleAsPixels(DEFAULT_PPM))
+    this.restore({
+      ppm: DEFAULT_PPM, wallThickness: 0.14 * DEFAULT_PPM, wallHeight: 2.8,
+      walls: sampleAsPixels(DEFAULT_PPM),
+    })
     this.setTool('pan')
     this.view.k = 0.7
     this.fitView()

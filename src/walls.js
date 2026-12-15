@@ -132,7 +132,7 @@ export function buildWalls(walls, opts = {}) {
         c: Math.min(Math.max(o.c, 0), len),
         w: Math.min(o.w || 0.9, len),
         sill: o.sill ?? DEFAULT_SILL,
-        head: o.head ?? DEFAULT_HEAD,
+        head: o.head ?? (o.type === 'window' ? DEFAULT_HEAD : DEFAULT_DOOR_H),
       }))
       .sort((a, b2) => a.c - b2.c)
 
@@ -159,7 +159,7 @@ export function buildWalls(walls, opts = {}) {
       const e = o.c + o.w / 2 + ext
 
       if (o.type === 'door') {
-        const doorH = o.head ?? DEFAULT_DOOR_H
+        const doorH = Math.min(o.head, height)
         if (height - doorH > 1e-3) {
           const m = segBox(o.w, height - doorH, t, wallMat)
           placeSeg(m, sax, saz, sbx, sbz, s, e, doorH, height)
@@ -316,9 +316,8 @@ export function buildSlab(walls, opts = {}) {
   // 天花板
   const cMat = ceilingMaterial()
   for (const shape of shapes) {
-    const g = shapeToFloorGeometry(shape, 0, 2.0)
-    g.rotateX(Math.PI) // 翻过来朝下
-    g.translate(0, height, 0)
+    // 双面材质无需翻转：绕 X 轴转 180° 也会把平面中的 Z 坐标镜像。
+    const g = shapeToFloorGeometry(shape, height, 2.0)
     const m = new THREE.Mesh(g, cMat)
     m.receiveShadow = true
     m.userData.isCeiling = true

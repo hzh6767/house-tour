@@ -24,7 +24,8 @@ kbd{display:inline-block;min-width:1.5em;padding:.1em .42em;margin:0 .12em;borde
 
 /* ══════════════════ 顶部工具条 ══════════════════ */
 #toolbar{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:12px;
-  padding:10px 14px;padding-top:max(10px,env(safe-area-inset-top));pointer-events:none;
+  padding:max(10px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) 10px max(14px,env(safe-area-inset-left));
+  pointer-events:none;
   background:linear-gradient(180deg,#000a,transparent)}
 .tb-left,.tb-right{display:flex;gap:8px;pointer-events:auto}
 .tb-mid{flex:1;text-align:center;overflow:hidden}
@@ -43,7 +44,7 @@ button.tb:active{transform:scale(.96)}
 button.tb.on{background:#2f6df6e6;border-color:#6f9dff}
 
 /* ══════════════════ 小地图 ══════════════════ */
-#minimap-wrap{position:absolute;right:14px;bottom:14px;bottom:max(14px,env(safe-area-inset-bottom));
+#minimap-wrap{position:absolute;right:max(14px,env(safe-area-inset-right));bottom:max(14px,env(safe-area-inset-bottom));
   width:172px;height:172px;border-radius:14px;overflow:hidden;background:#0d1218d9;
   border:1px solid #ffffff1f;backdrop-filter:blur(10px);box-shadow:0 8px 30px #000a;
   transition:width .2s,height .2s,opacity .2s}
@@ -63,9 +64,9 @@ button.tb.on{background:#2f6df6e6;border-color:#6f9dff}
 #joy-base.live{opacity:1}
 #joy-nub{position:absolute;left:50%;top:50%;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;
   background:#ffffffd0;box-shadow:0 3px 14px #000a}
-#touch-actions{position:absolute;right:16px;bottom:200px;bottom:calc(200px + env(safe-area-inset-bottom));
+#touch-actions{position:absolute;right:max(16px,env(safe-area-inset-right));bottom:200px;bottom:calc(200px + env(safe-area-inset-bottom));
   display:flex;flex-direction:column;gap:10px;z-index:6}
-button.ta{width:58px;height:58px;border-radius:50%;font-size:15px;font-weight:600;
+button.ta{touch-action:none;width:58px;height:58px;border-radius:50%;font-size:15px;font-weight:600;
   background:#111820d9;border:1px solid #ffffff20;backdrop-filter:blur(10px);color:#dfe6ef;
   display:grid;place-items:center}
 button.ta:active,button.ta.on{background:#2f6df6d9;border-color:#8fb2ff}
@@ -79,19 +80,8 @@ button.ta:active,button.ta.on{background:#2f6df6d9;border-color:#8fb2ff}
 #hintbar.fade{opacity:0}
 
 /* ══════════════════ 加载 ══════════════════ */
-/* [hidden] 兜底：ID 选择器里的 display 会盖掉浏览器默认的 [hidden]{display:none}，
-   所以凡是用 .hidden = true 切换的元素都要在这里显式补一条。 */
-#loading[hidden],
-#toolbar[hidden],
-#crosshair[hidden],
-#minimap-wrap[hidden],
-#start[hidden],
-#dropzone[hidden],
-#menu[hidden],
-#help[hidden],
-#joystick[hidden],
-#touch-actions[hidden],
-#plan-editor[hidden]{display:none!important}
+/* 保证隐藏的控件（含静态模式的上传按钮）不会被自定义 display 重新显示。 */
+[hidden]{display:none!important}
 
 #loading{position:absolute;inset:0;display:grid;place-items:center;background:#080a0ded;z-index:40;
   backdrop-filter:blur(6px)}
@@ -127,10 +117,19 @@ button.ta:active,button.ta.on{background:#2f6df6d9;border-color:#8fb2ff}
 .choice .ct{margin-top:12px;font-size:17px;font-weight:600;letter-spacing:.02em}
 .choice .cd{margin-top:8px;font-size:12.5px;line-height:1.75;color:#8593a5}
 
-.dropzone{margin-top:18px;padding:20px;border-radius:16px;border:1.5px dashed #ffffff22;text-align:center;
+.dropzone{display:block;width:100%;margin-top:18px;padding:20px;border-radius:16px;border:1.5px dashed #ffffff22;text-align:center;
   color:#8b98aa;font-size:13px;cursor:pointer;transition:border-color .18s,background .18s,color .18s}
 .dropzone:hover,.dropzone.drag{border-color:#3f7bff;background:#3f7bff14;color:#cfe0ff}
 .dropzone b{color:#6ea0ff}
+.import-unit{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;
+  margin-top:12px;font-size:13px;color:#b5c3d8}
+.import-unit span{color:#96a6bc;font-size:12px}
+.import-unit select,#model-picker select{padding:7px 12px;background:#141f31;color:#e8ecf1;
+  border:1px solid #ffffff35;border-radius:9px;font:inherit}
+#model-picker{width:min(92vw,500px);color:inherit}
+#model-picker::backdrop{background:#05080cbf}
+#model-picker select{width:100%}
+.dropzone:focus-visible,.import-unit select:focus-visible,#model-picker :focus-visible{outline:2px solid #82b8ff;outline-offset:3px}
 
 .recent{margin-top:22px}
 .recent-h{font-size:12px;color:#6b7a8d;letter-spacing:.08em;margin-bottom:10px}
@@ -140,7 +139,14 @@ button.ta:active,button.ta.on{background:#2f6df6d9;border-color:#8fb2ff}
 .rchip:hover{border-color:#3f7bffaa;background:#172234}
 .rchip .sz{color:#66748a;font-size:11px}
 
-.start-foot{margin-top:26px;text-align:center;font-size:11.5px;color:#5d6a7c;line-height:1.8}
+.start-foot{margin-top:26px;text-align:center;font-size:12px;color:#93a1b3;line-height:1.8}
+#start-options[inert]{opacity:.6}
+#startup-error{max-width:510px;margin:auto;padding:24px;text-align:center;
+  border-radius:18px;border:1px solid #344965;background:#101925}
+#startup-error h2{font-size:20px;margin:0 0 10px}
+#startup-reason{margin:0 auto 20px;line-height:1.75;color:#b4c4da}
+.sample-preview{display:inline-block;margin:10px 12px;color:#a9cbff;text-underline-offset:3px}
+#slow-retry{margin-left:12px}
 
 /* 设置 / 帮助 */
 .panel{max-width:540px;padding:24px;border-radius:20px;background:#0f151fee;border:1px solid #ffffff17;
@@ -248,17 +254,36 @@ button.tool.on kbd{opacity:.9;color:#fff}
   #minimap-wrap.big{width:min(70vw,300px);height:min(70vw,300px)}
   button.tb span{display:none}
   button.tb{min-width:44px;padding:9px}
-  #touch-actions{bottom:170px}
+  #touch-actions{bottom:calc(152px + env(safe-area-inset-bottom))}
 
   /* 侧栏改成抽屉 */
   .pe-side{position:absolute;left:0;top:0;bottom:0;width:min(86vw,330px);z-index:3;
     transform:translateX(-100%);transition:transform .25s;box-shadow:14px 0 44px #000c}
+  .pe-side:not(.open){visibility:hidden}
   .pe-side.open{transform:none}
   .pe-toggle{display:grid;place-items:center}
 }
 @media (max-width:420px){
   .choices{grid-template-columns:1fr}
 }
+/* 低矮的横屏上，三枚按钮横排放在地图下方，避开工具条和底部安全区。 */
+@media (max-height:520px){
+  #stage{
+    --action-size:clamp(42px,13vh,54px);
+    --map-bottom:calc(max(10px,env(safe-area-inset-bottom)) + var(--action-size) + 10px);
+    --map-limit:calc(100dvh - var(--map-bottom) - max(10px,env(safe-area-inset-top)) - 64px);
+  }
+  #stage:has(#touch-actions[hidden]){--map-bottom:max(10px,env(safe-area-inset-bottom))}
+  #touch-actions{bottom:max(10px,env(safe-area-inset-bottom));flex-direction:row;gap:8px}
+  button.ta{width:var(--action-size);height:var(--action-size)}
+  #minimap-wrap{width:min(132px,var(--map-limit));height:min(132px,var(--map-limit));bottom:var(--map-bottom)}
+  #minimap-wrap.big{width:min(48vw,300px,var(--map-limit));height:min(48vw,300px,var(--map-limit))}
+  #minimap-wrap.mini{width:min(96px,var(--map-limit));height:min(96px,var(--map-limit))}
+  #hintbar{max-width:46vw}
+}
+:is(button,input[type=range],input[type=number],input[type=checkbox],select,a[href],[role=button]):focus-visible{
+  outline:3px solid #94ceff;outline-offset:4px}
+#view:focus-visible{outline:2px solid #94ceff;outline-offset:-2px}
 @media (prefers-reduced-motion:reduce){
   *{transition:none!important;animation:none!important}
 }

@@ -1,13 +1,8 @@
 // 生成测试用模型：一个 6m x 4m x 2.7m 的单间，单位故意用【毫米】，用来验证自动单位识别。
-// 产出 models/test-room.glb 和 models/test-room.zip（zip 里放同一个 glb），供自动化测试用。
+// 仅在新建的测试目录中输出，绝不写入开发者现有的 models/。
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { fileURLToPath } from 'node:url'
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const OUT = path.join(ROOT, 'models')
-fs.mkdirSync(OUT, { recursive: true })
 
 const MM = 1000
 const W = 6 * MM, D = 4 * MM, H = 2.7 * MM, T = 120 // 墙厚 120mm
@@ -76,8 +71,6 @@ const header = Buffer.alloc(12); header.write('glTF', 0); header.writeUInt32LE(2
 const jh = Buffer.alloc(8); jh.writeUInt32LE(json.length, 0); jh.writeUInt32LE(0x4E4F534A, 4)
 const bh = Buffer.alloc(8); bh.writeUInt32LE(bin.length, 0); bh.writeUInt32LE(0x004E4942, 4)
 const glb = Buffer.concat([header, jh, json, bh, bin])
-fs.writeFileSync(path.join(OUT, 'test-room.glb'), glb)
-console.log(`models/test-room.glb  ${glb.length} bytes, ${idx.length / 3} triangles, units=mm`)
 
 // ---- zip 版本 ----
 function crc32(buf){let c,crc=0xFFFFFFFF;for(let n=0;n<buf.length;n++){c=(crc^buf[n])&0xFF;for(let k=0;k<8;k++)c=c&1?(c>>>1)^0xEDB88320:c>>>1;crc=(crc>>>8)^c}return (crc^0xFFFFFFFF)>>>0}
@@ -97,5 +90,9 @@ function zipOf(entries) {
   return Buffer.concat([...parts, cenBuf, eocd])
 }
 const zip = zipOf([['户型/readme.txt', Buffer.from('test archive')], ['户型/test-room.glb', glb]])
-fs.writeFileSync(path.join(OUT, 'test-room.zip'), zip)
-console.log(`models/test-room.zip  ${zip.length} bytes`)
+
+export function writeTestAssets(out) {
+  fs.mkdirSync(out)
+  fs.writeFileSync(path.join(out, 'test-room.glb'), glb, { flag: 'wx' })
+  fs.writeFileSync(path.join(out, 'test-room.zip'), zip, { flag: 'wx' })
+}

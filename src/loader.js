@@ -1,10 +1,10 @@
 // 模型载入。支持 .glb/.gltf/.obj/.fbx/.stl/.ply/.dae/.3mf 以及打包好的 .zip。
 // 载入后统一做归一化：单位换算、居中、落地、材质修正、统计信息。
 import * as THREE from 'three'
-import { unzip, virtualFS, pickEntry } from './zip.js'
+import { unzip, virtualFS, modelEntries, normalizePath, MODEL_EXT } from './zip.js'
 import { extOf, baseName, stripExt, formatBytes } from './util.js'
 
-export const MODEL_EXT = ['.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.dae', '.3mf']
+export { MODEL_EXT }
 export const ZIP_EXT = ['.zip']
 export const ACCEPT = [...MODEL_EXT, ...ZIP_EXT, '.mtl', '.bin', '.png', '.jpg', '.jpeg', '.webp', '.ktx2'].join(',')
 
@@ -95,13 +95,16 @@ async function fetchWithProgress(url, onProgress) {
 
 /* ───────────── 各格式 ───────────── */
 
-async function loadGLTF(buffer, path, manager, onError) {
+async function loadGLTF(buffer, path, manager) {
   const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js')
   const loader = new GLTFLoader(manager)
   const draco = await getDraco()
   if (draco) loader.setDRACOLoader(draco)
   const ktx2 = await getKTX2()
-  if (ktx2) loader.setKTX2Loader(ktx2)
+  // 转码器可跨场景复用，但外置的 .ktx2 要用当前模型自己的资源目录。
+  if (ktx2) loader.setKTX2Loader({
+    load: (url, ...args) => ktx2.load(manager.resolveURL(url), ...args),
+  })
   const meshopt = await getMeshopt()
   if (meshopt) loader.setMeshoptDecoder(meshopt)
 
@@ -115,24 +118,23 @@ async function loadGLTF(buffer, path, manager, onError) {
   })
 }
 
-async function loadOBJ(text, manager, mtlText = null, mtlName = null) {
+async function loadOBJ(text, manager, libraries = []) {
   const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js')
   const loader = new OBJLoader(manager)
 
-  if (mtlText) {
+  if (libraries.length) {
     const { MTLLoader } = await import('three/addons/loaders/MTLLoader.js')
     const ml = new MTLLoader(manager)
-    try {
-      const materials = ml.parse(mtlText, '')
-      materials.preload()
-      loader.setMaterials(materials)
-    } catch (err) {
-      console.warn('[loader] MTL 解析失败，使用默认材质:', err?.message || err)
-    }
+    // 按材质所属的 MTL 目录解析贴图。不能共用 OBJ 的路径或随意取第一个同名文件。
+    const creators = libraries.map(({ path, text }) => ml.parse(text, dirOf(path)))
+    loader.setMaterials({
+      create(name) {
+        return creators.find((c) => Object.hasOwn(c.materialsInfo, name))?.create(name)
+      },
+    })
   }
 
-  const obj = loader.parse(text)
-  return { object: obj, animations: [] }
+  return { object: loader.parse(text), animations: [] }
 }
 
 async function loadFBX(buffer, path, manager) {
@@ -193,7 +195,7 @@ const LIGHTS_AND_CAMERAS = /^(Light|Camera|AmbientLight|DirectionalLight|PointLi
  * @returns {{ bounds: THREE.Box3, stats: object, autoScale: number, size: THREE.Vector3 }}
  */
 export function normalizeImported(object, opts = {}) {
-  const { autoUnit = true, targetSpan = 14, orientation = 0 } = opts
+  const { autoUnit = true, orientation = 0, unit = autoUnit ? 'auto' : 'm' } = opts
 
   // 1) 先转朝向
   if (orientation) object.rotation.x = orientation
@@ -214,22 +216,12 @@ export function normalizeImported(object, opts = {}) {
   if (box.isEmpty()) throw new Error('模型里没有可显示的几何体')
 
   let size = box.getSize(new THREE.Vector3())
-  let span = Math.max(size.x, size.z, size.y)
-  let autoScale = 1
-
-  if (autoUnit && span > 0.001) {
-    // 反复乘/除 10，把尺寸拉进 3~45 米的合理区间
-    let guard = 0
-    while (span > 45 && guard++ < 8) {
-      span /= 10
-      autoScale /= 10
-    }
-    guard = 0
-    while (span < 3 && guard++ < 8) {
-      span *= 10
-      autoScale *= 10
-    }
-  }
+  const scales = { m: 1, cm: 0.01, mm: 0.001, in: 0.0254, ft: 0.3048 }
+  if (unit !== 'auto' && !Object.hasOwn(scales, unit)) throw new Error('未知的模型单位')
+  // 先尊重显式单位。自动模式不把小物件放大，也不把整栋楼缩成一个房间。
+  // 仅对高度和水平跨度都达千级的旧版室内模型保留毫米兼容。
+  const looksLikeMm = size.y >= 1000 && Math.max(size.x, size.z) >= 1000
+  const autoScale = unit === 'auto' ? (looksLikeMm ? 0.001 : 1) : scales[unit]
 
   if (autoScale !== 1) {
     object.scale.multiplyScalar(autoScale)
@@ -286,45 +278,35 @@ export function normalizeImported(object, opts = {}) {
     textures: textures.size,
   }
 
-  return { bounds: new THREE.Box3().setFromObject(object), stats, autoScale, size }
+  return { bounds: new THREE.Box3().setFromObject(object), stats, autoScale, size, sourceUnit: unit }
 }
 
 /* ───────────── 对外入口 ───────────── */
 
-/**
- * 载入单个文件（或压缩包）。
- * @param {File} file
- * @param {{ onProgress?: (pct:number, label:string)=>void, onStage?: (text:string)=>void }} ui
- */
+const dirOf = (name) => name.slice(0, name.lastIndexOf('/') + 1)
+
+/** `ui.files` 是一起选中的模型、材质、缓冲区和贴图，不做部分上传。 */
 export async function loadModelFile(file, ui = {}) {
-  const ext = extOf(file.name)
-  const { onProgress, onStage } = ui
-
-  onStage?.(`读取 ${file.name}（${formatBytes(file.size)}）`)
-  onProgress?.(2, '')
-
-  if (ZIP_EXT.includes(ext)) {
+  const list = ui.files ? Array.from(ui.files) : [file]
+  if (list.some((f) => extOf(f.name) === '.zip')) {
+    if (list.length > 1) throw new Error('请单独导入一个 ZIP，配套文件请一同打包')
     return loadFromZip(file, ui)
   }
 
-  if (!MODEL_EXT.includes(ext)) {
-    throw new Error(`不支持的文件格式：${ext || '未知'}（支持 ${MODEL_EXT.join(' ')} 和 .zip）`)
+  const files = new Map()
+  for (const f of list) {
+    const path = normalizePath(f.webkitRelativePath || f.name)
+    if (files.has(path)) throw new Error('所选文件重名，请保留目录结构打包 ZIP：' + path)
+    files.set(path, { blob: f, size: f.size })
   }
-
-  const raw = await readWithProgress(file, (p) => onProgress?.(Math.max(2, Math.round(p * 0.85)), ''))
-  onStage?.('解析模型…')
-  onProgress?.(90, '')
-
-  const manager = makeManager(onProgress)
-  const fileName = file.name
-  const dir = fileName.includes('/') ? fileName.slice(0, fileName.lastIndexOf('/') + 1) : ''
-
-  const result = await dispatch(ext, raw, file, dir, manager)
-  onProgress?.(100, '')
-  return finalize(result, file.name, file.size)
+  const out = await loadFromEntries(files, ui)
+  out.looseBundle = list.length > 1
+  out.sourceFile = out.looseBundle ? null : file
+  return out
 }
 
 function readWithProgress(file, onPct) {
+  if (typeof FileReader === 'undefined') return file.arrayBuffer()
   return new Promise((resolve, reject) => {
     const fr = new FileReader()
     fr.onprogress = (e) => {
@@ -336,7 +318,7 @@ function readWithProgress(file, onPct) {
   })
 }
 
-async function dispatch(ext, raw, file, dir, manager) {
+async function dispatch(ext, raw, dir, manager) {
   switch (ext) {
     case '.glb':
       return loadGLTF(raw, dir, manager)
@@ -366,11 +348,11 @@ async function dispatch(ext, raw, file, dir, manager) {
   }
 }
 
-function finalize(result, sourceName, sizeBytes = null) {
+function finalize(result, sourceName, sizeBytes, unit) {
   const object = result.object
   if (!object) throw new Error('模型内容为空')
   object.name = object.name || stripExt(sourceName)
-  const norm = normalizeImported(object)
+  const norm = normalizeImported(object, { unit })
   return {
     object,
     animations: (result.animations || []).length,
@@ -380,60 +362,60 @@ function finalize(result, sourceName, sizeBytes = null) {
   }
 }
 
-/**
- * 从 zip 里读模型：解压 → 建虚拟文件系统 → 找到入口文件 → 载入
- * 这样贴图和 .bin 都能被自动找到
- */
 export async function loadFromZip(file, ui = {}) {
-  const { onProgress, onStage } = ui
-  onStage?.(`解压 ${file.name}（${formatBytes(file.size)}）`)
-  onProgress?.(4, '')
-
+  ui.onStage?.(`解压 ${file.name}（${formatBytes(file.size)}）`)
+  ui.onProgress?.(4, '')
   const files = await unzip(file)
-  onProgress?.(30, '')
-  onStage?.(`压缩包内 ${files.size} 个文件，准备虚拟目录…`)
+  ui.onProgress?.(30, '')
+  const out = await loadFromEntries(files, ui, file)
+  out.archiveName = file.name
+  out.sourceFile = file
+  return out
+}
 
-  const entry = pickEntry(files)
-  if (!entry) throw new Error('压缩包里没找到模型文件（.glb/.gltf/.obj/.fbx/.stl/.ply/.dae）')
+// 同一条导入路径处理 ZIP、目录、浏览器文件多选，避免模型与配套资源脱节。
+async function loadFromEntries(files, ui, archive = null) {
+  const { onProgress, onStage, chooseEntry, unit } = ui
+  const entries = modelEntries(files)
+  if (!entries.length) throw new Error('没有可导入的模型（支持 ' + MODEL_EXT.join(' ') + '）')
+  const entry = ui.entry || (entries.length > 1 && chooseEntry ? await chooseEntry(entries) : entries[0])
+  if (!entry) throw new DOMException('已取消选择模型', 'AbortError')
+  if (!entries.includes(entry)) throw new Error('找不到指定的模型入口：' + entry)
 
-  const vfs = virtualFS(files, THREE)
-  const manager = vfs.manager
+  const { blob } = files.get(entry)
   const ext = extOf(entry)
-  const dir = entry.slice(0, entry.lastIndexOf('/') + 1)
-  const entryUrl = vfs.urlFor(entry)
-  if (!entryUrl) throw new Error('无法定位入口文件：' + entry)
-
-  onStage?.(`解析 ${baseName(entry)}…`)
-  onProgress?.(55, '')
-
+  const vfs = virtualFS(files, THREE)
+  const { manager } = vfs
   try {
+    onStage?.(`读取 ${baseName(entry)}（${formatBytes(blob.size)}）`)
+    const start = archive ? 30 : 2
+    const raw = await readWithProgress(blob, (p) => onProgress?.(Math.round(start + p * (85 - start) / 100), ''))
+    onStage?.(`解析 ${baseName(entry)}…`)
+    onProgress?.(90, '')
     let result
     if (ext === '.obj') {
-      const text = await new Response(files.get(entry).blob).text()
-      // 找同目录的 .mtl
-      const mtlName = (text.match(/^\s*mtllib\s+(.+)$/m) || [])[1]?.trim()
-      let mtlText = null
-      if (mtlName) {
-        const key = vfs.resolve(entry, mtlName)
-        const f = files.get(key) || [...files.entries()].find(([k]) => k.endsWith('/' + mtlName))?.[1]
-        if (f) mtlText = await new Response(f.blob).text()
+      const text = new TextDecoder().decode(raw)
+      const libraries = []
+      for (const match of text.matchAll(/^[ \t]*mtllib[ \t]+(.+)$/gmi)) {
+        const ref = match[1].trim().replace(/^"(.+)"$/, '$1')
+        // 先把含空格的文件名当成整体，再兼容同一行列出多个材质库。
+        const path = vfs.resolve(entry, ref)
+        const paths = path ? [path] : ref.split(/\s+/).map((name) => vfs.resolve(entry, name))
+        for (const key of paths) {
+          if (!key) throw new Error('缺少材质库，请与模型一起选择或打包 ZIP：' + ref)
+          libraries.push({ path: key, text: await files.get(key).blob.text() })
+        }
       }
-      result = await loadOBJ(text, manager, mtlText, mtlName)
-    } else if (ext === '.glb' || ext === '.fbx' || ext === '.stl' || ext === '.ply' || ext === '.3mf') {
-      const buf = await new Response(files.get(entry).blob).arrayBuffer()
-      result = await dispatch(ext, buf, { name: entry }, dir, manager)
+      result = await loadOBJ(text, manager, libraries)
     } else {
-      const text = await new Response(files.get(entry).blob).text()
-      result = await dispatch(ext, new TextEncoder().encode(text).buffer, { name: entry }, dir, manager)
+      result = await dispatch(ext, raw, dirOf(entry), manager)
     }
-
-    onProgress?.(100, '')
-    const out = finalize(result, entry, file.size)
-    out.archiveName = file.name
+    const out = finalize(result, entry, archive?.size ?? blob.size, unit)
     out.entry = entry
     out.contained = files.size
-    // 文件系统要留着，贴图可能还在异步加载；交给调用方在换场景时回收
+    // 贴图可能还在异步加载，换场景时再回收。
     out._vfs = vfs
+    onProgress?.(100, '')
     return out
   } catch (err) {
     vfs.revoke()
@@ -455,7 +437,10 @@ export async function loadModelUrl(url, ui = {}) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const blob = await res.blob()
     const f = new File([blob], name, { type: 'application/zip' })
-    return loadFromZip(f, ui)
+    const out = await loadFromZip(f, ui)
+    out.url = url
+    out.sourceFile = null
+    return out
   }
 
   if (!MODEL_EXT.includes(ext)) throw new Error('不支持该格式：' + ext)
@@ -466,10 +451,9 @@ export async function loadModelUrl(url, ui = {}) {
   onStage?.('解析模型…')
 
   const manager = makeManager(onProgress)
-  const dir = url.slice(0, url.lastIndexOf('/') + 1)
-  const result = await dispatch(ext, buf, { name }, dir, manager)
+  const result = await dispatch(ext, buf, dirOf(url), manager)
   onProgress?.(100, '')
-  const out = finalize(result, name, buf.byteLength)
+  const out = finalize(result, name, buf.byteLength, ui.unit)
   out.url = url
   return out
 }
