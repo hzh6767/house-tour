@@ -151,7 +151,7 @@ export class Environment {
         this.ground.position.y = y
         return this.ground
       }
-      this.scene.remove(this.ground)
+      this.ground.removeFromParent()
       this.ground.geometry.dispose()
       this.ground = null
     }
@@ -190,7 +190,7 @@ export class Environment {
       this.skyMat.dispose()
     }
     if (this.ground) {
-      this.scene.remove(this.ground)
+      this.ground.removeFromParent()
       this.ground.geometry.dispose()
       this.groundMat.dispose()
     }

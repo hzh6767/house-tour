@@ -63,7 +63,8 @@ class App {
 
     this._last = performance.now()
     this._hinted = new Set()
-    this._footprintPending = null
+    this._activeLoad = null
+    this._serverAvailable = false
     this._footprintCell = 0.1
     this.ready = false
     // 太阳位置的基准偏移，finalizeScene 里会按场景尺寸重算
@@ -211,6 +212,12 @@ class App {
   /* ══════════════ 场景装载 ══════════════ */
 
   _clearScene() {
+    $('#manual-share').hidden = true
+    $('#share-url').value = ''
+    if (this._lockSoonHandler) {
+      window.removeEventListener('pointerdown', this._lockSoonHandler)
+      this._lockSoonHandler = null
+    }
     if (this.current) {
       disposeLoaded(this.current.loaded ?? this.current)
       this.sceneRoot.remove(this.current.root)
@@ -286,6 +293,7 @@ class App {
     }
 
     this.current = { root, kind, name, walls, loaded }
+    this.updateUploadButton()
     this.ready = true
 
     // 名字
@@ -345,30 +353,29 @@ class App {
 
   requestLockSoon() {
     if (isTouch()) return
-    const el = this.canvas
     // 先撤掉上一次还没触发的监听，否则连续载入几个场景会叠好几个，
     // 用户第一次点击时会把 requestLock 连调多次
     if (this._lockSoonHandler) {
       window.removeEventListener('pointerdown', this._lockSoonHandler)
       this._lockSoonHandler = null
     }
-    const once = () => {
+    const once = (event) => {
       this._lockSoonHandler = null
-      this.player.requestLock()
+      if (event.target === this.canvas && this.player.enabled && !this._activeLoad) this.player.requestLock()
       window.removeEventListener('pointerdown', once)
     }
     this._lockSoonHandler = once
     // 用户不点就不锁，浏览器不允许
     window.addEventListener('pointerdown', once, { once: true })
-    void el
   }
 
   loadSample() {
-    this.showLoading('正在搭建样品房…')
-    this._clearScene()
+    const job = this.showLoading('正在搭建样品房…')
     setTimeout(() => {
+      if (!job.current()) return
       try {
         const s = buildSampleHouse()
+        this._clearScene()
         this.finalizeScene({
           root: s.root,
           kind: 'sample',
@@ -386,9 +393,9 @@ class App {
   }
 
   buildFromPlan(walls, opts = {}) {
-    this.showLoading('正在生成 3D 空间…')
-    this._clearScene()
+    const job = this.showLoading('正在生成 3D 空间…')
     setTimeout(() => {
+      if (!job.current()) return
       try {
         const height = opts.height ?? this.plan.wallHeight
         const { root, slab } = buildHouse(walls, {
@@ -418,6 +425,7 @@ class App {
           root.add(m)
         }
 
+        this._clearScene()
         root.name = opts.name || '自建户型'
         this.finalizeScene({
           root,
@@ -448,22 +456,17 @@ class App {
       return
     }
 
-    this.showLoading(`准备载入 ${main.name}`)
+    const job = this.showLoading(`准备载入 ${main.name}`)
     const t0 = performance.now()
 
     try {
-      const loaded = await loadModelFile(main, {
-        onStage: (t) => this.setLoadingText(t, ''),
-        onProgress: (p, label) => this.setLoadingProgress(p, label),
-      })
+      const loaded = await loadModelFile(main, job)
+      if (!job.current()) return disposeLoaded(loaded)
       loaded.localFile = main
 
       this._clearScene()
       this.setLoadingText('整理场景…', '')
       this.setLoadingProgress(96, '')
-
-      // 大模型先在后台烘小地图，不阻塞进入
-      this.footprintPending = loaded.object
 
       this.finalizeScene({
         root: loaded.object,
@@ -482,18 +485,17 @@ class App {
       // 后台烘俯视图给小地图
       setTimeout(() => this.bakeFootprintAsync(loaded.object), 400)
     } catch (err) {
+      if (!job.current()) return
       this.hideLoading()
       this.fail(err, '模型载入失败')
     }
   }
 
-  async loadUrl(url, opts = {}) {
-    this.showLoading(`载入 ${baseName(url)}`)
+  async loadUrl(url) {
+    const job = this.showLoading(`载入 ${baseName(url)}`)
     try {
-      const loaded = await loadModelUrl(url, {
-        onStage: (t) => this.setLoadingText(t, ''),
-        onProgress: (p, label) => this.setLoadingProgress(p, label),
-      })
+      const loaded = await loadModelUrl(url, job)
+      if (!job.current()) return disposeLoaded(loaded)
       this._clearScene()
       this.finalizeScene({
         root: loaded.object,
@@ -504,15 +506,16 @@ class App {
       this.hideLoading()
       setTimeout(() => this.bakeFootprintAsync(loaded.object), 400)
     } catch (err) {
+      if (!job.current()) return
       this.hideLoading()
       this.fail(err, '载入失败')
     }
-    void opts
   }
 
   bakeFootprintAsync(root) {
     if (!root || this.current?.root !== root) return
     const run = () => {
+      if (this.current?.root !== root) return
       try {
         const fp = bakeFootprint(root, Math.max(0.06, this._footprintCell || 0.1))
         if (!fp) return
@@ -541,12 +544,38 @@ class App {
 
   /* ══════════════ 加载界面 ══════════════ */
 
-  showLoading(text = '正在载入') {
+  showLoading(text = '正在载入', uploading = false) {
+    // 解析器并不都能中断。用任务身份隔离旧回调并回收迟到的模型。
+    this._activeLoad?.abort()
+    const controller = new AbortController()
+    this._activeLoad = controller
+    const current = () => this._activeLoad === controller && !controller.signal.aborted
+    const cancel = $('#ld-cancel')
+    cancel.textContent = uploading ? '取消上传' : '取消载入'
+    $('#ld-note').textContent = uploading ? '文件将保存到当前服务器的模型目录' : '首次载入大型模型可能需要一些时间'
+    this.player.exitLock()
+    this.player.enabled = false
     $('#loading').hidden = false
     $('#ld-pct').textContent = '0%'
     $('#ld-fill').style.width = '0%'
     $('#ld-file').textContent = ''
     this.setLoadingText(text, '')
+    cancel.focus({ preventScroll: true })
+    return {
+      current,
+      signal: controller.signal,
+      onStage: (stage) => { if (current()) this.setLoadingText(stage, '') },
+      onProgress: (percent, label) => { if (current()) this.setLoadingProgress(percent, label) },
+    }
+  }
+
+  cancelLoading() {
+    if (!this._activeLoad) return
+    this._activeLoad.abort()
+    this.hideLoading()
+    if (!this.current) this.showSheet('#start')
+    else if (!$('#start').hidden) this.hideSheets()
+    toast('已取消')
   }
 
   setLoadingText(text, sub) {
@@ -563,7 +592,9 @@ class App {
   }
 
   hideLoading() {
+    this._activeLoad = null
     $('#loading').hidden = true
+    this.player.enabled = !!this.current && $$('.sheet').every((sheet) => sheet.hidden)
   }
 
   /* ══════════════ 提示 ══════════════ */
@@ -627,6 +658,8 @@ class App {
   /* ══════════════ UI 绑定 ══════════════ */
 
   bindUI() {
+    $('#ld-cancel').addEventListener('click', () => this.cancelLoading())
+    $('#share-url').addEventListener('click', (e) => e.target.select())
     // 启动页
     $$('[data-go]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -662,7 +695,7 @@ class App {
     // 整页拖放
     window.addEventListener('dragover', (e) => {
       e.preventDefault()
-      $('#start').hidden = false
+      if (!this.current) $('#start').hidden = false
       dz.classList.add('drag')
     })
     window.addEventListener('drop', (e) => {
@@ -781,6 +814,14 @@ class App {
 
     // 键盘快捷键
     window.addEventListener('keydown', (e) => {
+      if (this._activeLoad) {
+        if (e.code === 'Escape') this.cancelLoading()
+        else if (e.code === 'Tab') {
+          e.preventDefault()
+          $('#ld-cancel').focus()
+        }
+        return
+      }
       if ($('#plan-editor').hidden === false) return
       const t = e.target
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
@@ -862,6 +903,8 @@ class App {
         this.uploadCurrent()
         break
       case 'back':
+        this._activeLoad?.abort()
+        this.hideLoading()
         this._clearScene()
         this.player.enabled = false
         $('#toolbar').hidden = true
@@ -897,25 +940,39 @@ class App {
   }
 
   async share() {
+    const scene = this.current
+    $('#manual-share').hidden = true
     const params = new URLSearchParams()
+    let separator = '?'
     if (this.current?.kind === 'sample') {
       params.set('s', '1')
     } else if (this.current?.kind === 'plan') {
       const s = this.plan.toShareString()
-      if (s.length < 6000) params.set('p', s)
-      else {
-        toast('户型太复杂，分享链接会很长，建议改用「上传到服务器」')
-        return
-      }
+      // 长户型数据放进 URL 片段，避免服务端请求行长度限制。
+      if (s.length >= 6000) separator = '#'
+      params.set('p', s)
     } else if (this.current?.loaded?.url) {
       params.set('m', this.current.loaded.url)
     } else {
-      toast('这个模型是本地临时载入的，服务器上没有。先用「上传到服务器」再分享')
+      toast(this._serverAvailable ? '请先将本地模型上传到服务器，再分享' : '本地模型只保存在这台设备，请直接发送模型文件或使用本地服务器')
       return
     }
-    const url = location.origin + location.pathname + '?' + params.toString()
+    const url = location.origin + location.pathname + separator + params.toString()
     const ok = await copyText(url)
-    toast(ok ? '分享链接已复制到剪贴板' : '复制失败，链接是：' + url.slice(0, 80) + '…', ok ? 2400 : 6000)
+    if (this.current !== scene) return
+    if (ok) {
+      toast('分享链接已复制到剪贴板')
+    } else {
+      $('#manual-share').hidden = false
+      const field = $('#share-url')
+      field.value = url
+      field.focus()
+      field.select()
+    }
+  }
+
+  updateUploadButton() {
+    $('[data-act="upload"]').hidden = !(this._serverAvailable && this.current?.loaded?.localFile)
   }
 
   async uploadCurrent() {
@@ -925,25 +982,28 @@ class App {
       toast('只有从本机拖入的模型才能上传。请重新拖一次文件，或直接放进 models 文件夹')
       return
     }
-    this.showLoading('正在上传到服务器…')
+    if (!this._serverAvailable) return toast('当前站点没有可用的上传服务')
+    const job = this.showLoading('正在上传到服务器…', true)
     this.setLoadingProgress(5, '')
     try {
       const res = await fetch('/_upload?name=' + encodeURIComponent(f.name), {
         method: 'POST',
+        signal: job.signal,
         body: f,
         headers: { 'Content-Type': 'application/octet-stream' },
       })
       const text = await res.text()
       if (!res.ok) throw new Error(text || `HTTP ${res.status}`)
       const json = JSON.parse(text)
+      if (!job.current()) return
       loaded.url = json.url
       this.refreshRecent()
-      if (this.current?.loaded !== loaded) return
+      if (!job.current() || this.current?.loaded !== loaded) return
       this.setLoadingProgress(100, formatBytes(json.size))
       this.hideLoading()
       toast(`已上传，可以分享链接了：${json.url}`)
     } catch (err) {
-      if (this.current?.loaded !== loaded) return
+      if (!job.current() || this.current?.loaded !== loaded) return
       this.hideLoading()
       toast('上传失败：' + (err?.message || err), 5000)
     }
@@ -954,11 +1014,18 @@ class App {
   async refreshRecent() {
     const wrap = $('#recent')
     const list = $('#recent-list')
+    if (location.hostname.endsWith('.github.io')) {
+      wrap.hidden = true
+      return
+    }
     try {
       const res = await fetch('/_models')
       if (!res.ok) throw new Error('HTTP ' + res.status)
       const { models } = await res.json()
-      if (!models?.length) {
+      if (!Array.isArray(models)) throw new Error('模型列表格式无效')
+      this._serverAvailable = true
+      this.updateUploadButton()
+      if (!models.length) {
         wrap.hidden = true
         return
       }
@@ -977,6 +1044,8 @@ class App {
         list.appendChild(b)
       }
     } catch {
+      this._serverAvailable = false
+      this.updateUploadButton()
       wrap.hidden = true
     }
   }
@@ -1293,7 +1362,7 @@ class App {
     } else if (m) {
       toast('分享链接里的模型地址不合法，只能是 models/ 下的文件')
     }
-    const planStr = p.get('p')
+    const planStr = p.get('p') || new URLSearchParams(location.hash.slice(1)).get('p')
     if (planStr) {
       try {
         const data = PlanEditor.deserialize(b64decode(planStr))

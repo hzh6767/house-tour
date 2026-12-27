@@ -68,8 +68,8 @@ function makeManager(onProgress) {
   return m
 }
 
-async function fetchWithProgress(url, onProgress) {
-  const res = await fetch(url)
+async function fetchWithProgress(url, onProgress, signal) {
+  const res = await fetch(url, { signal })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const total = Number(res.headers.get('content-length') || 0)
   if (!res.body || !total) return res.arrayBuffer()
@@ -311,7 +311,8 @@ export async function loadModelFile(file, ui = {}) {
     throw new Error(`不支持的文件格式：${ext || '未知'}（支持 ${MODEL_EXT.join(' ')} 和 .zip）`)
   }
 
-  const raw = await readWithProgress(file, (p) => onProgress?.(Math.max(2, Math.round(p * 0.85)), ''))
+  const raw = await readWithProgress(file, (p) => onProgress?.(Math.max(2, Math.round(p * 0.85)), ''), ui.signal)
+  ui.signal?.throwIfAborted()
   onStage?.('解析模型…')
   onProgress?.(90, '')
 
@@ -324,9 +325,14 @@ export async function loadModelFile(file, ui = {}) {
   return finalize(result, file.name, file.size)
 }
 
-function readWithProgress(file, onPct) {
+function readWithProgress(file, onPct, signal) {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
     const fr = new FileReader()
+    const cancel = () => fr.abort()
+    signal?.addEventListener('abort', cancel, { once: true })
+    fr.onloadend = () => signal?.removeEventListener('abort', cancel)
+    fr.onabort = () => reject(new DOMException('已取消读取', 'AbortError'))
     fr.onprogress = (e) => {
       if (e.lengthComputable) onPct((e.loaded / e.total) * 100)
     }
@@ -390,6 +396,7 @@ export async function loadFromZip(file, ui = {}) {
   onProgress?.(4, '')
 
   const files = await unzip(file)
+  ui.signal?.throwIfAborted()
   onProgress?.(30, '')
   onStage?.(`压缩包内 ${files.size} 个文件，准备虚拟目录…`)
 
@@ -451,9 +458,10 @@ export async function loadModelUrl(url, ui = {}) {
 
   if (ext === '.zip') {
     onStage?.(`下载 ${name}`)
-    const res = await fetch(url)
+    const res = await fetch(url, { signal: ui.signal })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const blob = await res.blob()
+    ui.signal?.throwIfAborted()
     const f = new File([blob], name, { type: 'application/zip' })
     const out = await loadFromZip(f, ui)
     out.url = url
@@ -463,7 +471,8 @@ export async function loadModelUrl(url, ui = {}) {
   if (!MODEL_EXT.includes(ext)) throw new Error('不支持该格式：' + ext)
 
   onStage?.(`下载 ${name}`)
-  const buf = await fetchWithProgress(url, onProgress)
+  const buf = await fetchWithProgress(url, onProgress, ui.signal)
+  ui.signal?.throwIfAborted()
   onProgress?.(85, '')
   onStage?.('解析模型…')
 

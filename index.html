@@ -59,17 +59,19 @@
   <!-- 底部提示 -->
   <div id="hintbar" hidden></div>
 
-  <!-- 加载进度 -->
-  <div id="loading" hidden>
+</div>
+
+  <!-- 加载层独立于舞台，始终在启动页和设置面板上方 -->
+  <div id="loading" role="dialog" aria-modal="true" aria-labelledby="ld-title" hidden>
     <div class="ld-box">
-      <div class="ld-title">正在载入</div>
+      <div class="ld-title" id="ld-title" role="status">正在载入</div>
       <div class="ld-file" id="ld-file"></div>
       <div class="ld-track"><div class="ld-fill" id="ld-fill"></div></div>
       <div class="ld-pct" id="ld-pct">0%</div>
-      <div class="ld-note" id="ld-note">大模型首次载入可能要十几秒；之后会走浏览器缓存</div>
+      <div class="ld-note" id="ld-note">首次载入大型模型可能需要一些时间</div>
+      <button type="button" class="btn" id="ld-cancel">取消载入</button>
     </div>
   </div>
-</div>
 
 <!-- ============ 启动页 ============ -->
 <div id="start" class="sheet">
@@ -150,8 +152,12 @@
     </div>
     <div class="panel-foot">
       <button class="btn" data-act="share">复制分享链接</button>
-      <button class="btn" data-act="upload">上传到服务器</button>
+      <button class="btn" data-act="upload" hidden>上传到服务器</button>
       <button class="btn ghost" data-act="back">换一个场景</button>
+    </div>
+    <div id="manual-share" hidden>
+      <label for="share-url">自动复制失败，请手动复制完整链接</label>
+      <input id="share-url" type="text" readonly spellcheck="false" autocomplete="off">
     </div>
     <div class="perf" id="perf"></div>
   </div>

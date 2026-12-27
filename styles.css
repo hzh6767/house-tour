@@ -93,7 +93,7 @@ button.ta:active,button.ta.on{background:#2f6df6d9;border-color:#8fb2ff}
 #touch-actions[hidden],
 #plan-editor[hidden]{display:none!important}
 
-#loading{position:absolute;inset:0;display:grid;place-items:center;background:#080a0ded;z-index:40;
+#loading{position:fixed;inset:0;display:grid;place-items:center;background:#080a0ded;z-index:100;
   backdrop-filter:blur(6px)}
 .ld-box{width:min(88vw,420px);text-align:center;padding:0 8px}
 .ld-title{font-size:17px;font-weight:600;letter-spacing:.04em}
@@ -102,7 +102,12 @@ button.ta:active,button.ta.on{background:#2f6df6d9;border-color:#8fb2ff}
 .ld-fill{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#2f6df6,#63d0ff);
   transition:width .25s ease}
 .ld-pct{font-size:12px;color:#7d8b9d;font-variant-numeric:tabular-nums}
-.ld-note{margin-top:14px;font-size:12px;color:#66748a;line-height:1.7}
+.ld-note{margin-top:14px;font-size:13px;color:#a6b6cc;line-height:1.7}
+#ld-cancel{margin-top:18px;min-height:44px}
+#manual-share{margin-top:16px;color:#c3d2e5;font-size:13px}
+#share-url{display:block;width:100%;margin-top:6px;padding:10px 12px;color:#e8f1ff;
+  background:#0b121e;border:1px solid #526582;border-radius:9px;font-size:16px}
+#ld-cancel:focus-visible,#share-url:focus-visible{outline:2px solid #63d0ff;outline-offset:3px}
 
 /* ══════════════════ 面板 ══════════════════ */
 .sheet{position:fixed;inset:0;z-index:50;overflow:auto;background:#080a0df2;backdrop-filter:blur(16px);

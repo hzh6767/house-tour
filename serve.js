@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const MODELS_DIR = path.join(ROOT, 'models')
 const FAVICON = path.join(ROOT, 'assets', 'favicon.png')
-const PORT = Number(process.env.PORT) || 5173
+const PORT = process.env.PORT === '0' ? 0 : Number(process.env.PORT) || 5173
 const HOST = process.env.HOST || '0.0.0.0'
 const MAX_UPLOAD = 800 * 1024 * 1024 // 800MB
 
@@ -53,6 +53,13 @@ function send(res, code, body, type = 'text/plain; charset=utf-8') {
   res.end(body)
 }
 
+function streamFile(file, res, options) {
+  const input = fs.createReadStream(file, options)
+  input.on('error', () => res.destroy())
+  res.once('close', () => input.destroy())
+  input.pipe(res)
+}
+
 // 内置图标：浏览器每次开页面都会自动请求 /favicon.ico，这里直接给它一个 PNG，
 // 免得控制台一直刷 404。图标文件在 assets/favicon.png，不依赖外网。
 function serveFavicon(req, res) {
@@ -64,60 +71,77 @@ function serveFavicon(req, res) {
       'Cache-Control': 'no-cache',
     })
     if (req.method === 'HEAD') return res.end()
-    fs.createReadStream(FAVICON).pipe(res)
+    streamFile(FAVICON, res)
   })
 }
 
-async function handleUpload(req, res, url) {
-  let name = ''
-  try {
-    name = decodeURIComponent(url.searchParams.get('name') || '')
-  } catch {
-    return send(res, 400, 'bad name')
+// 文件全部写入后才创建对外可见的文件名。同名并发上传也不会改写旧链接。
+async function publishModel(temporary, name) {
+  const ext = path.extname(name)
+  const stem = name.slice(0, -ext.length)
+  for (let index = 1; index <= 1000; index++) {
+    const suffix = (index === 1 ? '' : '-' + index) + ext
+    let base = stem.slice(0, 120 - suffix.length)
+    while (Buffer.byteLength(base + suffix) > 255) base = base.slice(0, -1)
+    const candidate = base + suffix
+    const dest = path.join(MODELS_DIR, candidate)
+    try {
+      try {
+        await fsp.link(temporary, dest)
+      } catch (err) {
+        if (!['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes(err.code)) throw err
+        // 部分移动硬盘和网络卷不支持硬链接，仍然要求独占创建。
+        await fsp.copyFile(temporary, dest, fs.constants.COPYFILE_EXCL)
+      }
+      return candidate
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+    }
   }
-  // 带路径分隔符或空字节的名字直接拒绝，不做「好心」的 basename 归一：明确比宽容更安全
-  if (/[\\/\0]/.test(name)) return send(res, 400, '文件名不能包含路径分隔符')
-  name = path.basename(name)
-  const ext = path.extname(name).toLowerCase()
-  if (!SAFE_NAME.test(name) || !ALLOWED_EXT.has(ext)) {
-    return send(res, 400, '文件名不合法（只允许字母数字点横线中文，且需为受支持的模型/贴图格式）')
-  }
-  await fsp.mkdir(MODELS_DIR, { recursive: true })
-  const dest = path.join(MODELS_DIR, name)
+  return null
+}
 
+async function handleUpload(req, res, url) {
+  const name = url.searchParams.get('name') || ''
+  const ext = path.extname(name).toLowerCase()
+  if (!SAFE_NAME.test(name) || name.startsWith('.') || name.includes('..') || !ALLOWED_EXT.has(ext)) {
+    return send(res, 400, '文件名不合法，请使用字母、数字、点、横线、下划线或中文，并保留模型或贴图的扩展名')
+  }
   const declared = Number(req.headers['content-length'] || 0)
   if (declared > MAX_UPLOAD) return send(res, 413, '文件过大')
 
+  let staging
   let written = 0
-  let aborted = false
-  const out = fs.createWriteStream(dest)
   try {
-    await new Promise((resolve, reject) => {
-      req.on('data', (c) => {
-        written += c.length
+    await fsp.mkdir(MODELS_DIR, { recursive: true })
+    staging = await fsp.mkdtemp(path.join(MODELS_DIR, '.upload-'))
+    const temporary = path.join(staging, 'model.tmp')
+    const file = await fsp.open(temporary, 'wx')
+    try {
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        written += chunk.length
         if (written > MAX_UPLOAD) {
-          aborted = true
-          reject(new Error('too large'))
-          req.destroy()
+          req.resume()
+          return send(res, 413, '文件过大')
         }
-      })
-      req.pipe(out)
-      out.on('finish', resolve)
-      out.on('error', reject)
-      req.on('error', reject)
-    })
-  } catch {
-    if (!aborted) {
-      try { await fsp.unlink(dest) } catch {}
-      return send(res, 500, '写入失败')
+        await file.writeFile(chunk)
+      }
+    } finally {
+      await file.close()
     }
-    try { await fsp.unlink(dest) } catch {}
-    return send(res, 413, '文件过大')
+    if (!written || !req.complete || (declared && declared !== written)) {
+      return send(res, 400, '模型内容为空或不完整')
+    }
+    const saved = await publishModel(temporary, name)
+    if (!saved) return send(res, 409, '同名模型过多，请换个文件名')
+    console.log('  ↑ 已保存 models/' + saved + '  (' + (written / 1048576).toFixed(1) + ' MB)')
+    send(res, 200, JSON.stringify({ ok: true, name: saved, url: 'models/' + saved, size: written }),
+      'application/json; charset=utf-8')
+  } catch {
+    if (!res.destroyed && !res.headersSent) send(res, 500, '写入失败')
+  } finally {
+    if (staging) await fsp.rm(staging, { recursive: true, force: true }).catch(() => {})
   }
-
-  console.log(`  ↑ 已保存 models/${name}  (${(written / 1048576).toFixed(1)} MB)`)
-  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify({ ok: true, name, url: `models/${name}`, size: written }))
 }
 
 async function handleList(res) {
@@ -153,7 +177,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/_upload' && req.method === 'POST') return handleUpload(req, res, url)
-  if (pathname === '/_models' && req.method === 'GET') return handleList(res)
+  if (pathname === '/_models' && req.method === 'GET') {
+    return handleList(res).catch(() => send(res, 500, '读取模型列表失败'))
+  }
   if (pathname === '/favicon.ico' || pathname === '/favicon.png') return serveFavicon(req, res)
 
   let rel = pathname === '/' || pathname.endsWith('/') ? pathname + 'index.html' : pathname
@@ -180,13 +206,13 @@ const server = http.createServer(async (req, res) => {
         headers['Content-Length'] = end - start + 1
         res.writeHead(206, headers)
         if (req.method === 'HEAD') return res.end()
-        return fs.createReadStream(file, { start, end }).pipe(res)
+        return streamFile(file, res, { start, end })
       }
     }
     headers['Content-Length'] = st.size
     res.writeHead(200, headers)
     if (req.method === 'HEAD') return res.end()
-    fs.createReadStream(file).pipe(res)
+    streamFile(file, res)
   })
 })
 
@@ -201,12 +227,14 @@ function localIPs() {
 }
 
 server.listen(PORT, HOST, () => {
+  const port = server.address().port
+  process.send?.({ port })
   const ips = localIPs()
   console.log('')
   console.log('  3D 看房 —— 服务已启动')
   console.log('  ──────────────────────────────────────')
-  console.log(`  本机打开    http://localhost:${PORT}/`)
-  for (const ip of ips) console.log(`  手机打开    http://${ip}:${PORT}/   ← 同一 WiFi`)
+  console.log(`  本机打开    http://localhost:${port}/`)
+  for (const ip of ips) console.log(`  手机打开    http://${ip}:${port}/   ← 同一 WiFi`)
   if (!ips.length) console.log('  手机打开    (未检测到局域网 IP，请检查网络)')
   console.log('')
   console.log(`  模型目录    ${MODELS_DIR}`)
