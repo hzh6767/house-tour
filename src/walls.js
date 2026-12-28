@@ -3,6 +3,7 @@
 //   { ax, az, bx, bz, t?, openings?: [{ type:'door'|'window', c, w, sill?, head? }] }
 //   c = 洞口中心距 A 点的距离(米)，w = 洞口宽度(米)
 import * as THREE from 'three'
+import { interiorCenter } from './plan-geometry.js'
 import { Grid, interiorMask, maskToShapes, shapeToFloorGeometry, simplify } from './raster.js'
 import { wallTexture, tileTexture, woodFloorTexture, marbleTexture } from './textures.js'
 
@@ -278,6 +279,7 @@ export function buildSlab(walls, opts = {}) {
 
   let shapes = shapesIn
   let interiorTiles = 0
+  let spawn = null
 
   if (!shapes) {
     if (!grid) return { floor: null, ceiling: null, interiorTiles: 0, bounds: null }
@@ -287,6 +289,8 @@ export function buildSlab(walls, opts = {}) {
       // 墙体没围起来（比如只有几段墙），退化成一个覆盖全部墙的方块地板
       return { floor: null, ceiling: null, interiorTiles: 0, bounds, grid }
     }
+    const center = interiorCenter(mask, grid.w, grid.h)
+    if (center) spawn = grid.toWorld(center.gx, center.gz)
     shapes = maskToShapes(grid, mask, { simplifyEps: 1.6, minArea: 2.0 })
   }
 
@@ -316,9 +320,15 @@ export function buildSlab(walls, opts = {}) {
   // 天花板
   const cMat = ceilingMaterial()
   for (const shape of shapes) {
-    const g = shapeToFloorGeometry(shape, 0, 2.0)
-    g.rotateX(Math.PI) // 翻过来朝下
-    g.translate(0, height, 0)
+    // 只翻转三角形绕序。绕世界 X 轴旋转会把整层天花板镜像到 -Z。
+    const g = shapeToFloorGeometry(shape, height, 2.0)
+    const index = g.index.array
+    for (let i = 0; i < index.length; i += 3) {
+      const first = index[i]
+      index[i] = index[i + 2]
+      index[i + 2] = first
+    }
+    g.computeVertexNormals()
     const m = new THREE.Mesh(g, cMat)
     m.receiveShadow = true
     m.userData.isCeiling = true
@@ -361,7 +371,7 @@ export function buildSlab(walls, opts = {}) {
     }
   }
 
-  return { group, interiorTiles, bounds, grid, shapes }
+  return { group, interiorTiles, bounds, grid, shapes, spawn }
 }
 
 /**

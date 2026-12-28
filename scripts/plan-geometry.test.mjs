@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PlanHistory } from '../src/plan-history.js'
-import { recalibrate, openingCenter, openingsFit, joinWalls, appendWall, areaLabel } from '../src/plan-geometry.js'
+import { recalibrate, openingCenter, openingsFit, joinWalls, appendWall, areaLabel, interiorCenter } from '../src/plan-geometry.js'
 
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-7, a + ' != ' + b)
 const wall = (ax, az, bx, bz, openings = []) => ({ ax, az, bx, bz, t: 6.72, openings })
@@ -142,4 +142,17 @@ test('底图和视图随换图还原，普通撤销保留当前缩放', () => {
   history.clear()
   assert.equal(history.restore(p), false)
   assert.equal(history.restore(p,true), false)
+})
+
+test('选在最大净空的中心，凹户型避开室外，空掩膜不产生落点', () => {
+  assert.equal(interiorCenter([0,0,0,0],2,2),null)
+  assert.deepEqual(interiorCenter(new Uint8Array(60).fill(1),10,6),{gx:5,gz:3})
+  const mask = [
+    1,1,1,1,1,1,1,
+    1,1,1,0,0,0,0,
+    1,1,1,0,0,0,0,
+    1,1,1,0,0,0,0,
+    1,1,1,0,0,0,0,
+  ]
+  assert.deepEqual(interiorCenter(mask,7,5),{gx:1.5,gz:2.5})
 })

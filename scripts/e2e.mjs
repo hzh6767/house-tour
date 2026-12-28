@@ -529,6 +529,14 @@ async function main() {
   check('户型已生成并命名', pl.name === '测试户型', pl.name)
   check('出生点在房间内', pl.pos[0] > 0.3 && pl.pos[0] < 4.7 && pl.pos[2] > 0.3 && pl.pos[2] < 3.7, pl.pos.map((v) => v.toFixed(2)).join(', '))
   check('站在地板上', Math.abs(pl.pos[1]) < 0.08, `y=${pl.pos[1].toFixed(3)}`)
+  const roof = await evaluate(`(() => {
+    const t = window.__tour
+    const points = [t.player.position, {x:0.5,z:0.5}, {x:4.5,z:3.5}]
+    const levels = points.map(({x,z})=>t.collision.ceilingAt(x,z,0.3,5))
+    const outside = t.collision.ceilingAt(2,-2,0.3,5)
+    return { aligned: levels.every(h=>Math.abs(h-2.7)<0.01) && outside === null, levels }
+  })()`)
+  check('天花板在墙体上方，没有绕世界原点镜像', roof.aligned, JSON.stringify(roof.levels))
   check('生成了天花板和窗玻璃', pl.ceilings >= 1 && pl.glass >= 1, `ceilings=${pl.ceilings} glass=${pl.glass}`)
   check('小地图可见', pl.minimap)
   const plDoor = await evaluate(`(() => {

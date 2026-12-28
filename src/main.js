@@ -275,13 +275,16 @@ class App {
     } else {
       sp = this.findSpawn(box)
     }
-    const g = this.collision.empty ? null : this.collision.groundAt(sp.x, sp.z, box.max.y + 2, 400, 0.5)
+    // 自建户型与样板间的地面在 y=0。只从脚下附近探测，不能从楼顶向下
+    // 第一个命中天花板就把人放在屋顶。导入模型的高度由 findSpawn 决定。
+    const floorY = kind === 'model' ? sp.y : 0
+    const g = this.collision.empty ? null : this.collision.groundAt(sp.x, sp.z, floorY + 0.2, 400, 0.2)
     sp.y = g !== null ? g + 0.05 : box.min.y
     this.player.placeAt(sp, spawn?.yaw ?? 0)
     if (!this.collision.empty) this.collision.pushOut(this.player.position, this.player.radius, this.player.height)
     // 出生点如果悬空，往下吸到地面
     if (!this.collision.empty) {
-      const g2 = this.collision.groundAt(this.player.position.x, this.player.position.z, this.player.position.y + 2, 400, 0.5)
+      const g2 = this.collision.groundAt(this.player.position.x, this.player.position.z, this.player.position.y + 0.2, 400, 0.2)
       if (g2 !== null) this.player.position.y = g2
       this.player.spawn.copy(this.player.position)
     }
@@ -324,7 +327,7 @@ class App {
     // 隐藏启动面板，开始走
     this.hideSheets()
     this.player.enabled = true
-    this.showHint('点击画面锁定鼠标，WASD 走动')
+    this.showHint(isTouch() ? '左侧拖动行走 · 右侧拖动转向' : '点击画面锁定鼠标，WASD 走动')
     this.requestLockSoon()
   }
 
@@ -346,9 +349,9 @@ class App {
       const x = center.x + dx
       const z = center.z + dz
       const g = this.collision.groundAt(x, z, box.max.y + 2, 400, 0.5)
-      if (g === null) continue
+      if (g === null || g < box.min.y - 0.005) continue
       // 头顶要留得下一个人
-      const ceil = this.collision.ceilingAt(x, g + 0.2, g + 0.2, 3.2)
+      const ceil = this.collision.ceilingAt(x, z, g + 0.2, 3.2)
       if (ceil !== null && ceil - g < 1.8) continue
       if (!best || g < best.y) best = new THREE.Vector3(x, g, z)
     }
@@ -437,7 +440,10 @@ class App {
           kind: 'plan',
           name: opts.name || '自建户型',
           walls,
-          spawn: null,
+          spawn: slab.spawn || {
+            x: (slab.bounds.minX + slab.bounds.maxX) / 2,
+            z: (slab.bounds.minZ + slab.bounds.maxZ) / 2,
+          },
         })
         this.hideLoading()
         toast(`已生成 ${walls.length} 段墙 · ${areaLabel(slab)}`)
@@ -1237,7 +1243,7 @@ class App {
       if (!this.ready) return
       const p = new THREE.Vector3(x, this.player.position.y, z)
       if (!this.collision.empty) {
-        const g = this.collision.groundAt(x, z, p.y + 2, 400, 0.5)
+        const g = this.collision.groundAt(x, z, this.current?.kind === 'model' ? p.y + 2 : 0.2, 400, 0.5)
         if (g !== null) p.y = g + 0.05
         this.collision.pushOut(p, this.player.radius, this.player.height)
       }

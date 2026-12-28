@@ -262,6 +262,11 @@ button.tool.on kbd{opacity:.9;color:#fff}
 @media (max-width:760px){
   .brand h1{font-size:29px}
   #toast,.panel-note{font-size:12.5px}
+  #toast{width:max-content;max-width:calc(100vw - 24px)}
+  #hintbar{top:calc(60px + env(safe-area-inset-top));bottom:auto;padding:7px 12px;font-size:12px}
+  body:has(#stage #toolbar:not([hidden])):not(:has(.sheet:not([hidden]))) #toast{
+    top:calc(110px + env(safe-area-inset-top));bottom:auto
+  }
   .brand .sub{font-size:12.5px}
   .sheet{padding:16px}
   .panel{padding:20px}

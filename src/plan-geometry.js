@@ -121,3 +121,33 @@ export function areaLabel(slab) {
     ? '封闭区域约 ' + (slab.interiorTiles * cell * cell).toFixed(1) + ' ㎡'
     : '未检测到封闭区域，已铺临时地板'
 }
+
+/**
+ * 在封闭掩膜里选出能容纳的最大正方形的中心。相同边长时靠近图心。
+ * 返回的是连续网格坐标（格子正中在 i + 0.5 处）。一行动态规划即可。
+ */
+export function interiorCenter(mask, width, height) {
+  const row = new Uint32Array(width + 1)
+  let best = null
+  let distance = Infinity
+  let size = 0
+  for (let z = 0; z < height; z++) {
+    let upperLeft = 0
+    for (let x = 0; x < width; x++) {
+      const above = row[x + 1]
+      const side = mask[z * width + x] ? 1 + Math.min(upperLeft, above, row[x]) : 0
+      row[x + 1] = side
+      upperLeft = above
+      if (!side || side < size) continue
+      const gx = x + 1 - side / 2
+      const gz = z + 1 - side / 2
+      const d = (gx - width / 2) ** 2 + (gz - height / 2) ** 2
+      if (side > size || d < distance) {
+        best = { gx, gz }
+        size = side
+        distance = d
+      }
+    }
+  }
+  return best
+}
