@@ -60,7 +60,8 @@ export class Environment {
   buildSky() {
     if (this.sky) return
     const tex = skyGradientTexture()
-    const geo = new THREE.SphereGeometry(1400, 32, 24)
+    // 相机远裁面为 900 米。天空球跟随相机且不写深度，半径需小于远裁面。
+    const geo = new THREE.SphereGeometry(600, 32, 24)
     const mat = new THREE.MeshBasicMaterial({
       map: tex,
       side: THREE.BackSide,

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PlanHistory } from '../src/plan-history.js'
+import { Minimap, niceScale } from '../src/minimap.js'
 import { recalibrate, openingCenter, openingsFit, joinWalls, appendWall, areaLabel, interiorCenter } from '../src/plan-geometry.js'
 
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-7, a + ' != ' + b)
@@ -155,4 +156,42 @@ test('选在最大净空的中心，凹户型避开室外，空掩膜不产生�
     1,1,1,0,0,0,0,
   ]
   assert.deepEqual(interiorCenter(mask,7,5),{gx:1.5,gz:2.5})
+})
+
+test('跟随小地图时正前方始终朝上，旋转后点位可逆且图角不会裁掉', () => {
+  const ops = []
+  const context = new Proxy({
+    createRadialGradient() { return { addColorStop() {} } },
+    rotate(angle) { ops.push(angle) },
+  }, { get(obj, key) { return obj[key] || (() => {}) } })
+  const canvas = {
+    style: {}, getContext() { return context }, addEventListener() {},
+    getBoundingClientRect() { return { width: 124, height: 124 } },
+  }
+  const map = new Minimap(canvas, { rotateWithPlayer: true })
+  map.setPlan({ bounds: { minX:-3, minZ:-1, maxX:1, maxZ:2 }, walls:[] })
+  for (let n = -180; n <= 180; n++) {
+    const yaw = n * Math.PI / 180
+    map.draw({x:-1,z:0.5},yaw)
+    const [x, y] = map.worldToScreen(-1-Math.sin(yaw),0.5-Math.cos(yaw))
+    near(x,62)
+    assert.ok(y < 62)
+    near(ops.at(-1),yaw)
+    for (const x of [-3,1]) for (const z of [-1,2]) {
+      const screen = map.worldToScreen(x,z)
+      assert.ok(screen.every(value => value >= 15.99 && value <= 108.01))
+      const point = map.screenToWorld(...screen)
+      near(point.x,x)
+      near(point.z,z)
+    }
+  }
+  map.rotateWithPlayer = false
+  map.draw({x:-1,z:0.5}, Math.PI / 2)
+  near(map.worldToScreen(-3,0.5)[0],16)
+})
+
+test('选择不超过可用宽度的 1、2 或 5 倍比例尺', () => {
+  for (const [value,expected] of [[0.29,0.2],[2.01,2],[4.9,2],[5,5],[103,100],[0,0]]) {
+    assert.equal(niceScale(value),expected)
+  }
 })

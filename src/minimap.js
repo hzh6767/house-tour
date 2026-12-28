@@ -11,7 +11,7 @@ export class Minimap {
     this.rotation = 0 // 0 = 正北朝上
     this.rotateWithPlayer = opts.rotateWithPlayer ?? false
     this.padding = 16
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2)
+    this.dpr = Math.min(globalThis.devicePixelRatio || 1, 2)
     this.onPick = null
     this._view = null
     this._rotUsed = 0
@@ -20,7 +20,7 @@ export class Minimap {
 
   _bind() {
     this.canvas.addEventListener('click', (e) => {
-      if (!this.plan || !this.onPick) return
+      if (e.shiftKey || !this.plan || !this.onPick) return
       const r = this.canvas.getBoundingClientRect()
       const p = this.screenToWorld(e.clientX - r.left, e.clientY - r.top)
       if (p) this.onPick(p)
@@ -45,18 +45,19 @@ export class Minimap {
     return { w, h }
   }
 
-  _computeView(w, h) {
+  _computeView(w, h, rotating = false) {
     const b = this.plan.bounds
     const spanX = Math.max(b.maxX - b.minX, 0.001)
     const spanZ = Math.max(b.maxZ - b.minZ, 0.001)
-    const span = Math.max(spanX, spanZ)
+    // 跟随模式预留对角线长度，转头时不裁掉角落，也不用反复缩放。
+    const span = rotating ? Math.hypot(spanX, spanZ) : Math.max(spanX, spanZ)
     const k = (Math.min(w, h) - this.padding * 2) / span
     const cx = (b.minX + b.maxX) / 2
     const cz = (b.minZ + b.maxZ) / 2
-    this._view = { k, cx, cz, w, h }
+    this._view = { k, cx, cz, w, h, rotating }
   }
 
-  worldToScreen(x, z, rot = 0) {
+  worldToScreen(x, z, rot = this._rotUsed) {
     const v = this._view
     if (!v) return [0, 0]
     const dx = x - v.cx
@@ -96,9 +97,13 @@ export class Minimap {
       return
     }
 
-    const rot = this.rotateWithPlayer || opts.rotate ? -yaw - Math.PI / 2 : 0
+    // 世界方向 (-sin(yaw), -cos(yaw)) 在屏幕中旋转 +yaw 后指向正上方。
+    const rotating = !!(this.rotateWithPlayer || opts.rotate)
+    const rot = rotating ? yaw : 0
     this._rotUsed = rot
-    if (!this._view || this._view.w !== w || this._view.h !== h) this._computeView(w, h)
+    if (!this._view || this._view.w !== w || this._view.h !== h || this._view.rotating !== rotating) {
+      this._computeView(w, h, rotating)
+    }
 
     // 背景
     ctx.fillStyle = 'rgba(8,12,17,0.55)'
@@ -139,7 +144,7 @@ export class Minimap {
     // 指北针
     ctx.save()
     ctx.translate(w - 20, 20)
-    ctx.rotate(-rot)
+    ctx.rotate(rot)
     ctx.fillStyle = 'rgba(255,255,255,0.65)'
     ctx.beginPath()
     ctx.moveTo(0, -8)
@@ -203,8 +208,8 @@ export class Minimap {
       for (let gy = 0; gy < g.h; gy++) {
         for (let gx = 0; gx < g.w; gx++) {
           if (!g.data || !g.data[gy * g.w + gx]) continue
-          const wx = b.minX + gx * cell
-          const wz = b.minZ + gy * cell
+          const wx = b.minX + (gx + 0.5) * cell
+          const wz = b.minZ + (gy + 0.5) * cell
           const [sx, sy] = this.worldToScreen(wx, wz, rot)
           if (sx < -size || sy < -size || sx > v.w + size || sy > v.h + size) continue
           ctx.fillRect(sx - size / 2, sy - size / 2, size + 0.5, size + 0.5)
@@ -259,12 +264,11 @@ export class Minimap {
   }
 }
 
-function niceScale(meters) {
-  const steps = [0.5, 1, 2, 5, 10, 20, 50]
-  for (const s of steps) {
-    if (meters <= s) return s
-  }
-  return Math.round(meters / 10) * 10
+export function niceScale(meters) {
+  if (!Number.isFinite(meters) || meters <= 0) return 0
+  const unit = 10 ** Math.floor(Math.log10(meters))
+  const step = meters >= 5 * unit ? 5 : meters >= 2 * unit ? 2 : 1
+  return Number((step * unit).toPrecision(3))
 }
 
 /** 由户型墙段生成小地图数据 */

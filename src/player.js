@@ -46,6 +46,7 @@ export class Player {
     this.onGroundFail = null
     this.spawn = this.position.clone()
     this.spawnYaw = 0
+    this.spawnPitch = 0
 
     // 供小地图/调试读取
     this.speed = 0
@@ -176,20 +177,21 @@ export class Player {
 
   /* ───────────── 状态 ───────────── */
 
-  placeAt(point, yaw = 0) {
+  placeAt(point, yaw = 0, pitch = 0) {
     this.position.copy(point)
     this.vy = 0
     this.yaw = yaw
-    this.pitch = 0
+    this.pitch = pitch
     this.spawn.copy(point)
     this.spawnYaw = yaw
+    this.spawnPitch = pitch
   }
 
   respawn() {
     this.position.copy(this.spawn)
     this.vy = 0
     this.yaw = this.spawnYaw
-    this.pitch = 0
+    this.pitch = this.spawnPitch
   }
 
   get eyeY() {

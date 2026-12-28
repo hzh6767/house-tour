@@ -23,7 +23,6 @@ class App {
 
     this.quality = detectQuality()
     this.autoQuality = true
-    this.qualityExplicit = 0
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
@@ -60,7 +59,6 @@ class App {
     this._frameTimes = []
     this._autoTuneAt = 0
     this._tuneIdx = 0
-    this._tuneLadder = []
 
     this._last = performance.now()
     this._hinted = new Set()
@@ -134,6 +132,8 @@ class App {
     const now = performance.now()
     const dt = Math.min((now - this._last) / 1000, 0.1)
     this._last = now
+    // 启动页和户型编辑器不显示 3D 舞台，停止绘制，避免按空场景帧率自动调档。
+    if (!this.ready || !$('#plan-editor').hidden) return
 
     // 帧率统计
     if (dt > 0) {
@@ -151,12 +151,14 @@ class App {
     this.env.sun.position.set(p.x + this._sunOffset.x, this._sunOffset.y, p.z + this._sunOffset.z)
     this.env.sun.target.position.set(p.x, p.y, p.z)
     this.env.sun.target.updateMatrixWorld()
-    if (this.env.sky) this.env.sky.position.set(p.x, this.env.sky.position.y, p.z)
+    if (this.env.sky) this.env.sky.position.copy(this.camera.position)
 
     this.renderer.render(this.scene, this.camera)
 
     if (this.ready && !$('#minimap-wrap').hidden) {
-      this.minimap.draw(this.player.position, this.player.yaw, { fov: this.camera.fov })
+      const vertical = this.camera.fov * Math.PI / 180
+      const fov = 2 * Math.atan(Math.tan(vertical / 2) * this.camera.aspect) * 180 / Math.PI
+      this.minimap.draw(this.player.position, this.player.yaw, { fov })
     }
 
     this.autoTune(now)
@@ -167,14 +169,15 @@ class App {
     if (this._frameTimes.length < 45) return
     this._autoTuneAt = now + 2200
 
-    if (this.fps < 26 && this.quality > 0) {
-      this.setQuality(this.quality - 1, { auto: true })
+    if (this.fps < 26 && this.quality > 1) {
+      this._tuneIdx = 0
+      this.setQuality(this.quality - 1)
     } else if (this.fps > 58 && this.quality < 3) {
       // 慢慢往上试，别来回抖
       this._tuneIdx++
       if (this._tuneIdx >= 3) {
         this._tuneIdx = 0
-        this.setQuality(this.quality + 1, { auto: true })
+        this.setQuality(this.quality + 1)
       }
     } else {
       this._tuneIdx = 0
@@ -182,22 +185,26 @@ class App {
     this.updateStatsLine()
   }
 
-  setQuality(level, opts = {}) {
-    level = clamp(Math.round(level), 0, 3)
-    const prev = this.quality
-    this.quality = level
-    if (!opts.auto) {
-      this.autoQuality = false
-      this.qualityExplicit = level
-      this.settings.quality = level
-      this.saveSettings()
-    }
-    if (level === prev && !opts.force) return
+  chooseQuality(value) {
+    // 0 是跟随帧率自动调整的模式，渲染使用 1 到 3 档。
+    this.autoQuality = value === 0
+    this._tuneIdx = 0
+    this._frameTimes.length = 0
+    this._autoTuneAt = performance.now() + 2200
+    this.setQuality(this.autoQuality ? detectQuality() : value, true)
+  }
 
+  setQuality(level, force = false) {
+    level = clamp(Math.round(level), 1, 3)
+    if (level === this.quality && !force) return
+    this.quality = level
     this.renderer.setPixelRatio(this.pixelRatio())
     this.resize()
-    this.env.setQuality(level === 0 ? 1 : level)
-    this.renderer.shadowMap.enabled = level >= 2
+    this.env.setQuality(level)
+    const shadow = $('#s-shadow').checked && level >= 2
+    this.renderer.shadowMap.enabled = shadow
+    this.env.sun.castShadow = shadow
+    $('#s-shadow').title = level < 2 ? '流畅档位暂不渲染阴影' : ''
 
     // 改完阴影设置要让材质重新编译
     this.scene.traverse((o) => {
@@ -207,10 +214,8 @@ class App {
       }
     })
 
-    const q = $('#s-q')
-    if (q && opts.auto) q.value = String(level)
-    const lbl = $('#v-q')
-    if (lbl) lbl.textContent = QUALITY_NAMES[level] + (this.autoQuality ? '' : ' (手动)')
+    $('#s-q').value = String(this.autoQuality ? 0 : level)
+    $('#v-q').textContent = this.autoQuality ? '自动 · ' + QUALITY_NAMES[level] : QUALITY_NAMES[level] + ' (手动)'
     this.updateStatsLine()
   }
 
@@ -261,7 +266,7 @@ class App {
     this.collision.add(this.sceneRoot)
 
     // 光照范围
-    this.env.fitToBounds(box)
+    this.env.fitToBounds(box, { shadow: this.renderer.shadowMap.enabled })
     this._sunOffset = new THREE.Vector3(
       box.min.x - center.x + Math.max(size.x, 8) * 0.9,
       Math.max(14, size.y + 16),
@@ -280,7 +285,9 @@ class App {
     const floorY = kind === 'model' ? sp.y : 0
     const g = this.collision.empty ? null : this.collision.groundAt(sp.x, sp.z, floorY + 0.2, 400, 0.2)
     sp.y = g !== null ? g + 0.05 : box.min.y
-    this.player.placeAt(sp, spawn?.yaw ?? 0)
+    // 斜向观察更容易同时看到墙角和地面，避免一进小房间就正对白墙。
+    const angle = kind === 'plan' ? -Math.PI / 4 : 0
+    this.player.placeAt(sp, spawn?.yaw ?? angle, kind === 'plan' ? -0.32 : 0)
     if (!this.collision.empty) this.collision.pushOut(this.player.position, this.player.radius, this.player.height)
     // 出生点如果悬空，往下吸到地面
     if (!this.collision.empty) {
@@ -292,10 +299,10 @@ class App {
     // 小地图数据
     if (walls && walls.length) {
       this.minimap.setPlan(planFromWalls(walls))
-      $('#minimap-wrap').hidden = false
+      $('#minimap-wrap').hidden = !$('#s-map').checked
     } else if (footprint) {
       this.minimap.setPlan(planFromGrid(footprint.grid, footprint.bounds))
-      $('#minimap-wrap').hidden = false
+      $('#minimap-wrap').hidden = !$('#s-map').checked
     } else {
       $('#minimap-wrap').hidden = true
     }
@@ -532,7 +539,7 @@ class App {
         if (!fp) return
         if (this.current?.root !== root) return
         this.minimap.setPlan(planFromGrid(fp.grid, fp.bounds))
-        $('#minimap-wrap').hidden = false
+        $('#minimap-wrap').hidden = !$('#s-map').checked
       } catch (err) {
         console.warn('[footprint] 生成俯视图失败:', err?.message || err)
       }
@@ -753,13 +760,7 @@ class App {
     const q = $('#s-q')
     q.addEventListener('input', () => {
       const v = Number(q.value)
-      if (v === 0) {
-        this.autoQuality = true
-        this.setQuality(detectQuality(), { force: true })
-      } else {
-        this.setQuality(v)
-      }
-      $('#v-q').textContent = QUALITY_NAMES[v] + (v === 0 ? '' : ' (手动)')
+      this.chooseQuality(v)
       this.settings.quality = v
       this.saveSettings()
     })
@@ -772,15 +773,7 @@ class App {
         this.saveSettings()
       })
     }
-    bind('#s-shadow', (v) => {
-      this.env.sun.castShadow = v
-      this.renderer.shadowMap.enabled = v
-      this.scene.traverse((o) => {
-        const list = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []
-        for (const m of list) if (m) m.needsUpdate = true
-      })
-      if (v) this.env.setQuality(this.quality)
-    })
+    bind('#s-shadow', () => this.setQuality(this.quality, true))
     bind('#s-bob', (v) => {
       this.player.bobEnabled = v
     })
@@ -797,6 +790,8 @@ class App {
       const cur = m.rotateWithPlayer ? 1 : 0
       const next = (cur + 1) % 2
       m.rotateWithPlayer = next === 1
+      this.settings.follow = m.rotateWithPlayer
+      this.saveSettings()
       $('#mm-mode').textContent = modes[next]
       m.fit()
     })
@@ -1247,7 +1242,7 @@ class App {
         if (g !== null) p.y = g + 0.05
         this.collision.pushOut(p, this.player.radius, this.player.height)
       }
-      this.player.placeAt(p, this.player.yaw)
+      this.player.placeAt(p, this.player.yaw, this.player.pitch)
       this.showHint('已移动到点击位置')
     }
   }
@@ -1296,7 +1291,20 @@ class App {
 
   loadSettings() {
     try {
-      return JSON.parse(localStorage.getItem('house-tour-settings') || '{}')
+      const raw = JSON.parse(localStorage.getItem('house-tour-settings') || '{}')
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+      const settings = {}
+      for (const key of ['shadow', 'map', 'bob', 'ceiling', 'follow']) {
+        if (typeof raw[key] === 'boolean') settings[key] = raw[key]
+      }
+      for (const key of ['speed', 'fov', 'sens', 'eye']) {
+        const input = $('#s-' + key)
+        if (Number.isFinite(raw[key])) settings[key] = clamp(raw[key], Number(input.min), Number(input.max))
+      }
+      if (Number.isInteger(raw.quality) && raw.quality >= 0 && raw.quality <= 3) {
+        settings.quality = raw.quality
+      }
+      return settings
     } catch {
       return {}
     }
@@ -1342,13 +1350,9 @@ class App {
       if (s[id] !== undefined) $(k).checked = s[id]
     }
     this.player.bobEnabled = $('#s-bob').checked
-    if (s.quality !== undefined && s.quality !== 0) {
-      $('#s-q').value = String(s.quality)
-      this.autoQuality = false
-      this.setQuality(s.quality, { force: true })
-    } else {
-      this.setQuality(this.quality, { force: true })
-    }
+    this.minimap.rotateWithPlayer = s.follow === true
+    $('#mm-mode').textContent = s.follow ? '跟随朝向' : '俯视'
+    this.chooseQuality(s.quality ?? 0)
   }
 
   /* ══════════════ 深链接 ══════════════ */
