@@ -223,6 +223,9 @@ button.tool.on kbd{opacity:.9;color:#fff}
 .pe-calib input:focus{outline:none;border-color:#3f7bff}
 .pe-stat{padding:10px 13px;border-radius:10px;background:#ffffff0a;border:1px solid #ffffff12;
   font-size:11.5px;color:#7f8d9f;font-variant-numeric:tabular-nums;line-height:1.7}
+.pe-side button:disabled,.pe-canvas button:disabled{opacity:.45;cursor:default}
+.pe-side [hidden]{display:none!important}
+#pe-scale{color:#a5c5fb;letter-spacing:normal;font-variant-numeric:tabular-nums}
 .pe-foot{flex-direction:row;flex-wrap:wrap;gap:8px;margin-top:auto}
 .pe-foot .btn{flex:1;min-width:88px;padding:9px 10px}
 .pe-canvas{flex:1;position:relative;min-width:0;background:#0a0d11;

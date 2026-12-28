@@ -203,16 +203,17 @@
       <div class="pe-group">
         <button class="btn wide" data-pe="pick-image">载入平面图…</button>
         <input type="file" id="plan-file" accept="image/*" hidden>
+        <button class="btn ghost" data-pe="remove-image" hidden>移除底图，保留描线</button>
         <button class="btn wide ghost" data-pe="gen-demo">没有图？载入示例户型</button>
       </div>
 
       <div class="pe-group">
         <div class="pe-lab">墙高 <em id="pe-hv">2.80</em> m</div>
-        <input type="range" id="pe-h" min="2" max="4" step="0.05" value="2.8">
+        <input type="range" id="pe-h" aria-label="墙高（米）" min="2" max="4" step="0.05" value="2.8">
         <div class="pe-lab">墙厚 <em id="pe-tv">0.12</em> m</div>
-        <input type="range" id="pe-t" min="0.06" max="0.5" step="0.01" value="0.12">
+        <input type="range" id="pe-t" aria-label="墙厚（米）" min="0.06" max="0.5" step="0.01" value="0.12">
         <div class="pe-lab">默认门宽 <em id="pe-dv">0.90</em> m</div>
-        <input type="range" id="pe-d" min="0.6" max="2.4" step="0.05" value="0.9">
+        <input type="range" id="pe-d" aria-label="默认门宽（米）" min="0.6" max="2.4" step="0.05" value="0.9">
       </div>
 
       <div class="pe-group">
@@ -220,18 +221,18 @@
         <div class="pe-tools">
           <button class="tool on" data-tool="wall">画墙 <kbd>1</kbd></button>
           <button class="tool" data-tool="door">开门洞 <kbd>2</kbd></button>
-          <button class="tool" data-tool="erase">删墙 <kbd>3</kbd></button>
+          <button class="tool" data-tool="erase">删墙或门窗 <kbd>3</kbd></button>
           <button class="tool" data-tool="pan">平移视野 <kbd>4</kbd></button>
         </div>
         <label class="tg block"><input type="checkbox" id="pe-snap" checked><span>端点自动吸附</span></label>
       </div>
 
       <div class="pe-group">
-        <div class="pe-lab2">比例标定</div>
+        <div class="pe-lab2">比例标定 <span id="pe-scale"></span></div>
         <button class="btn wide" data-tool="calibrate">① 在图上点两处已知距离</button>
         <div class="pe-calib">
           <span>两点实际距离</span>
-          <input type="number" id="pe-calb" value="3" min="0.1" max="100" step="0.1">
+          <input type="number" id="pe-calb" aria-label="两点实际距离（米）" value="3" min="0.1" max="100" step="0.1">
           <span>米</span>
         </div>
         <button class="btn wide" data-pe="calib-apply">② 应用，算出比例尺</button>
@@ -244,7 +245,8 @@
       <button class="btn go wide" data-pe="build">生成 3D 空间 →</button>
 
       <div class="pe-group pe-foot">
-        <button class="btn" data-pe="undo">撤销</button>
+        <button class="btn" data-pe="undo" title="Ctrl / ⌘ + Z">撤销</button>
+        <button class="btn" data-pe="redo" title="Ctrl / ⌘ + Shift + Z">重做</button>
         <button class="btn" data-pe="fit">适配视图</button>
         <button class="btn" data-pe="clear">清空</button>
         <button class="btn ghost" data-pe="close">返回</button>

@@ -8,6 +8,7 @@ import { Minimap, planFromGrid, planFromWalls } from './minimap.js'
 import { buildHouse } from './walls.js'
 import { buildSampleHouse, SAMPLE_NAME } from './sample.js'
 import { PlanEditor } from './plan.js'
+import { recalibrate, openingCenter, areaLabel } from './plan-geometry.js'
 import { bakeFootprint } from './raster.js'
 import { loadModelFile, loadModelUrl, disposeLoaded, setRenderer, MODEL_EXT } from './loader.js'
 
@@ -435,7 +436,7 @@ class App {
           spawn: null,
         })
         this.hideLoading()
-        toast(`已生成 ${walls.length} 段墙 · 面积约 ${((slab.bounds.maxX - slab.bounds.minX) * (slab.bounds.maxZ - slab.bounds.minZ)).toFixed(1)} ㎡`)
+        toast(`已生成 ${walls.length} 段墙 · ${areaLabel(slab)}`)
       } catch (err) {
         this.hideLoading()
         this.fail(err)
@@ -1072,8 +1073,11 @@ class App {
           if (a === 'pick-image') $('#plan-file').click()
           else if (a === 'gen-demo') pe.loadDemo()
           else if (a === 'undo') pe.undo()
+          else if (a === 'redo') pe.redo()
+          else if (a === 'remove-image') pe.clearImage()
           else if (a === 'clear') {
             pe.push()
+            pe.cancelGesture()
             pe.walls = []
             pe._changed()
           } else if (a === 'calib-apply') this.applyCalibration()
@@ -1094,25 +1098,29 @@ class App {
         e.target.value = ''
       })
 
-      const h = $('#pe-h')
-      h.addEventListener('input', () => {
-        pe.wallHeight = Number(h.value)
-        $('#pe-hv').textContent = pe.wallHeight.toFixed(2)
+      $('#pe-calb').addEventListener('input', () => {
+        if (pe.calib) pe.draw()
       })
-      const t = $('#pe-t')
-      t.addEventListener('input', () => {
-        pe.wallThickness = Number(t.value) * pe.ppm
-        $('#pe-tv').textContent = Number(t.value).toFixed(2)
-        for (const w of pe.walls) w.t = pe.wallThickness
-        pe.draw()
-      })
-      const d = $('#pe-d')
-      d.addEventListener('input', () => {
-        pe.doorWidth = Number(d.value) * pe.ppm
-        $('#pe-dv').textContent = Number(d.value).toFixed(2)
-      })
+      for (const key of ['h', 't', 'd']) {
+        const slider = $('#pe-' + key)
+        slider.addEventListener('input', () => {
+          pe.push({ field: key })
+          const value = Number(slider.value)
+          if (key === 'h') pe.wallHeight = value
+          if (key === 'd') pe.doorWidth = value * pe.ppm
+          if (key === 't') {
+            pe.wallThickness = value * pe.ppm
+            for (const wall of pe.walls) wall.t = pe.wallThickness
+          }
+          pe._changed()
+        })
+        slider.addEventListener('change', () => pe.history.finish())
+        slider.addEventListener('blur', () => pe.history.finish())
+      }
       $('#pe-snap').addEventListener('change', (e) => {
+        pe.push()
         pe.snap = e.target.checked
+        pe._changed()
       })
       // 有的版本没有这个开关，存在才绑定
       const floorToggle = $('#pe-floor')
@@ -1141,25 +1149,17 @@ class App {
           return
         }
         const w = pe.walls[i]
-        const len = Math.hypot(w.bx - w.ax, w.bz - w.az)
-        const c = pe._distOn(w, p)
-        const dw = Math.min(pe.doorWidth, len * 0.7)
-        if (len - dw < 0.4 * pe.ppm) {
-          toast('这段墙太短，开不了门洞')
+        const target = pe._distOn(w, p)
+        const place = openingCenter(w, target, pe.doorWidth, pe.ppm)
+        if (place === null) {
+          toast('墙上没有足够空位，请减小门宽或先删除一个洞口')
           return
         }
         pe.push()
         w.openings = w.openings || []
-        // 位置和已有的重叠就往旁边挪
-        let place = clamp(c, dw / 2 + 0.1 * pe.ppm, len - dw / 2 - 0.1 * pe.ppm)
-        for (const o of w.openings) {
-          if (Math.abs(o.c - place) < (o.w + dw) / 2) {
-            place = clamp(o.c + (o.w + dw) / 2, dw / 2, len - dw / 2)
-          }
-        }
-        w.openings.push({ type: 'door', c: place, w: dw, head: 2.1 })
+        w.openings.push({ type: 'door', c: place, w: pe.doorWidth, head: 2.1 })
         pe._changed()
-        toast('已开门洞')
+        toast(Math.abs(place - target) > 0.02 * pe.ppm ? '已在最近的空位开门洞' : '已开门洞')
       })
     }
     void this
@@ -1173,42 +1173,26 @@ class App {
       toast('先在图上点两处已知距离的两端（左侧「比例标定」按钮，或按 5）')
       return
     }
-    const meters = clamp(Number($('#pe-calb').value) || 0, 0.1, 200)
+    const meters = Number($('#pe-calb').value)
     const px = Math.hypot(c.b.x - c.a.x, c.b.z - c.a.z)
-    if (px < 8) {
-      toast('两点太近了，重新点一下更远的两处')
+    let updated
+    try {
+      updated = recalibrate(pe, px, meters)
+    } catch (err) {
+      toast(err.message)
       return
     }
-    const oldPpm = pe.ppm
-    const newPpm = px / meters
-    pe.ppm = newPpm
-    pe.calibrated = true
-
-    // 已有的墙段按比例换算，免得描完之后标定会跑偏
-    if (pe.walls.length && Math.abs(newPpm - oldPpm) > 1e-6) {
-      const k = newPpm / oldPpm
-      for (const w of pe.walls) {
-        w.ax *= k
-        w.az *= k
-        w.bx *= k
-        w.bz *= k
-        w.t = (w.t || pe.wallThickness) * k
-        for (const o of w.openings || []) {
-          o.c *= k
-          o.w *= k
-        }
-      }
-      pe.wallThickness *= k
-      pe.doorWidth *= k
-    }
-
+    pe.push()
+    Object.assign(pe, updated)
     pe.calib = null
     pe.setTool('wall')
     pe._changed()
-    toast(`比例尺已设定：1 米 ≈ ${newPpm.toFixed(1)} 像素（图上 ${px.toFixed(0)}px = ${meters} 米）`)
+    toast(`比例尺已设定：1 米 ≈ ${pe.ppm.toFixed(1)} 像素（图上 ${px.toFixed(0)}px = ${meters} 米）`)
   }
 
   closePlanEditor() {
+    this.plan.readId++
+    this.plan.cancelGesture()
     $('#plan-editor').hidden = true
     if (!this.current) this.showSheet('#start')
     else this.hideSheets()
@@ -1220,6 +1204,8 @@ class App {
       toast('先描几段墙')
       return
     }
+    this.plan.readId++
+    this.plan.cancelGesture()
     $('#plan-editor').hidden = true
     this.buildFromPlan(walls, {
       height: this.plan.wallHeight,

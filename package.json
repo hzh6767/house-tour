@@ -8,7 +8,8 @@
     "start": "node serve.js",
     "vendor": "node scripts/vendor.js",
     "postinstall": "node scripts/vendor.js",
-    "test": "node scripts/make-test-assets.mjs && node scripts/e2e.mjs"
+    "test:plan": "node --test scripts/plan-geometry.test.mjs",
+    "test": "npm run test:plan && node scripts/make-test-assets.mjs && node scripts/e2e.mjs"
   },
   "dependencies": {
     "three": "^0.180.0",

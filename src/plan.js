@@ -4,6 +4,8 @@
 //   t / c / w 都是像素；生成时统一除以 ppm 变米。
 import { $, $$, toast, clamp, b64encode, b64decode, isTouch } from './util.js'
 import { sampleAsPixels } from './sample.js'
+import { appendWall } from './plan-geometry.js'
+import { PlanHistory } from './plan-history.js'
 
 const DEFAULT_PPM = 56 // 每米像素，用户标定后会改
 const MIN_WALL_PX = 12
@@ -28,7 +30,8 @@ export class PlanEditor {
     this.imgScale = 1
     this.imgOffset = { x: 0, z: 0 }
     this.view = { x: 0, z: 0, k: 1 } // 画布平移缩放（像素坐标系）
-    this.history = []
+    this.history = new PlanHistory()
+    this.readId = 0
     this.doorWidth = 0.9 * DEFAULT_PPM
     this.wallThickness = 0.12 * DEFAULT_PPM
     this.wallHeight = 2.8
@@ -93,6 +96,7 @@ export class PlanEditor {
     const c = this.canvas
 
     c.addEventListener('pointerdown', (e) => {
+      if (e.isPrimary === false || (e.button !== 0 && e.button !== 1)) return
       c.setPointerCapture?.(e.pointerId)
       const r = c.getBoundingClientRect()
       const p = this.toWorld(e.clientX - r.left, e.clientY - r.top)
@@ -103,8 +107,8 @@ export class PlanEditor {
       }
 
       if (this.tool === 'calibrate') {
-        if (!this.calib) this.calib = { a: p, b: null, meters: 3 }
-        else if (!this.calib.b) this.calib.b = p
+        if (!this.calib || this.calib.b) this.calib = { a: p, b: null }
+        else this.calib.b = p
         this.draw()
         return
       }
@@ -113,7 +117,11 @@ export class PlanEditor {
         const hit = this.hitWall(p, 12 / this.view.k)
         if (hit !== null) {
           this.push()
-          this.walls.splice(hit, 1)
+          const wall = this.walls[hit]
+          const c = this._distOn(wall, p)
+          const opening = (wall.openings || []).findIndex((o) => Math.abs(c - o.c) <= o.w / 2)
+          if (opening >= 0) wall.openings.splice(opening, 1)
+          else this.walls.splice(hit, 1)
           this._changed()
         }
         return
@@ -129,6 +137,7 @@ export class PlanEditor {
     })
 
     c.addEventListener('pointermove', (e) => {
+      if (e.isPrimary === false) return
       const r = c.getBoundingClientRect()
       const p = this.toWorld(e.clientX - r.left, e.clientY - r.top)
 
@@ -159,12 +168,6 @@ export class PlanEditor {
         return
       }
 
-      if (this._drag?.kind === 'open' && this._openState) {
-        this._openState.c = this._distOn(this.walls[this._openState.i], p)
-        this.draw()
-        return
-      }
-
       this.hover = p
       // 悬停高亮：0 是合法下标，所以用 null 表示没有命中
       this.hoverWall = this.hitWall(p, 12 / this.view.k)
@@ -172,13 +175,14 @@ export class PlanEditor {
     })
 
     const end = (e) => {
-      if (this._drag?.kind === 'draw' && this.pending) {
+      if (e.isPrimary === false) return
+      if (e.type === 'pointerup' && this._drag?.kind === 'draw' && this.pending) {
         const len = Math.hypot(this.pending.bx - this.pending.ax, this.pending.bz - this.pending.az)
         if (len >= MIN_WALL_PX) {
           // 正交吸附的收尾
-          const t = clamp(this.wallThickness, 4, 60)
+          const t = this.wallThickness
           this.push()
-          this.walls.push({
+          this.walls = appendWall(this.walls, {
             ax: this.pending.ax,
             az: this.pending.az,
             bx: this.pending.bx,
@@ -186,15 +190,12 @@ export class PlanEditor {
             t,
             openings: [],
           })
-          this.mergeCollinear()
           this._changed()
         }
       }
       this.pending = null
       this._drag = null
-      this._openState = null
       this.draw()
-      void e
     }
     c.addEventListener('pointerup', end)
     c.addEventListener('pointercancel', end)
@@ -214,15 +215,19 @@ export class PlanEditor {
     window.addEventListener('keydown', (e) => {
       if ($('#plan-editor').hidden) return
       const t = e.target
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return
+      if (t?.matches?.('textarea, [contenteditable], input:not([type="range"]):not([type="checkbox"])')) return
       if (e.key === 'Escape') {
-        this.pending = null
-        if (this.tool === 'calibrate') this.calib = null
+        this.cancelGesture()
         this.draw()
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault()
-        this.undo()
+      if (e.ctrlKey || e.metaKey) {
+        const key = e.key.toLowerCase()
+        if ((key === 'z' || key === 'y') && !e.altKey) {
+          e.preventDefault()
+          if (key === 'y' || e.shiftKey) this.redo()
+          else this.undo()
+        }
+        return
       }
       if (e.key === '1') this.setTool('wall')
       if (e.key === '2') this.setTool('door')
@@ -292,99 +297,59 @@ export class PlanEditor {
     return clamp((p.x - w.ax) * ux + (p.z - w.az) * uz, 0, len)
   }
 
-  /** 同一条线上的墙段合并，避免描线时碎成很多小段 */
+  /** 用于外部一次性传入的墙组。交互描线只检测新加入的墙。 */
   mergeCollinear() {
-    const eps = 0.5
-    const out = []
-    const used = new Array(this.walls.length).fill(false)
-    const norm = (w) => {
-      const horizontal = Math.abs(w.bz - w.az) < Math.abs(w.bx - w.ax)
-      return { horizontal, key: horizontal ? Math.round(w.az / 2) * 2 : Math.round(w.ax / 2) * 2 }
-    }
-    // opening.c 是「从 A 端沿墙量过去的距离」，属于每段墙自己的相对坐标系。
-    // 合并后 A 会挪到新的最小端，所以必须先把每个洞还原成绝对坐标，再按新 A 重新投影，
-    // 否则门窗会整体串位（甚至被裁掉）。
-    const absOf = (w, o, horiz) => {
-      const len = Math.hypot(w.bx - w.ax, w.bz - w.az) || 1
-      const ux = (w.bx - w.ax) / len
-      const uz = (w.bz - w.az) / len
-      return horiz ? w.ax + o.c * ux : w.az + o.c * uz
-    }
-    const rebaseOpenings = (horiz, a, b, base, span) => {
-      const merged = []
-      for (const w of [a, b]) {
-        for (const o of w.openings || []) {
-          const c = absOf(w, o, horiz) - base
-          if (c >= 0 && c <= span) merged.push({ ...o, c })
-        }
-      }
-      merged.sort((x, y) => x.c - y.c)
-      return merged
-    }
-    for (let i = 0; i < this.walls.length; i++) {
-      if (used[i]) continue
-      let cur = { ...this.walls[i] }
-      const { horizontal, key } = norm(cur)
-      for (let j = i + 1; j < this.walls.length; j++) {
-        if (used[j]) continue
-        const o = this.walls[j]
-        const n2 = norm(o)
-        if (n2.horizontal !== horizontal || Math.abs(n2.key - key) > eps) continue
-        if (Math.abs((o.t || 10) - (cur.t || 10)) > eps) continue
-        // 只在端点相接时合并
-        const ends = [
-          [cur.ax, cur.az],
-          [cur.bx, cur.bz],
-        ]
-        const oends = [
-          [o.ax, o.az],
-          [o.bx, o.bz],
-        ]
-        const touch = ends.some(([x1, z1]) =>
-          oends.some(([x2, z2]) => Math.hypot(x1 - x2, z1 - z2) < eps * 4)
-        )
-        if (!touch) continue
-        if (horizontal) {
-          const xs = [cur.ax, cur.bx, o.ax, o.bx]
-          const nax = Math.min(...xs)
-          const nbx = Math.max(...xs)
-          const merged = rebaseOpenings(true, cur, o, nax, nbx - nax)
-          cur = { ...cur, ax: nax, bx: nbx, az: key, bz: key, openings: merged }
-        } else {
-          const zs = [cur.az, cur.bz, o.az, o.bz]
-          const naz = Math.min(...zs)
-          const nbz = Math.max(...zs)
-          const merged = rebaseOpenings(false, cur, o, naz, nbz - naz)
-          cur = { ...cur, az: naz, bz: nbz, ax: key, bx: key, openings: merged }
-        }
-        used[j] = true
-      }
-      used[i] = true
-      out.push(cur)
-    }
-    this.walls = out
+    this.walls = this.walls.reduce(appendWall, [])
   }
 
-  push() {
-    this.history.push(JSON.stringify(this.walls))
-    if (this.history.length > 60) this.history.shift()
+  cancelGesture() {
+    this.pending = null
+    this._drag = null
+    this.calib = null
+    this.hoverWall = null
   }
 
-  undo() {
-    const s = this.history.pop()
-    if (!s) return
-    try {
-      this.walls = JSON.parse(s)
-    } catch {
-      /* 忽略坏数据 */
+  push(options) {
+    this.readId++
+    this.history.record(this, options)
+  }
+
+  undo() { this.restore(false) }
+  redo() { this.restore(true) }
+
+  restore(redo) {
+    this.readId++
+    this.cancelGesture()
+    if (!this.history.restore(this, redo)) {
+      this.draw()
+      return
     }
     this._changed()
+    toast(redo ? '已重做' : '已撤销')
   }
 
   _changed() {
     this.updateStats()
+    this.syncControls()
     this.onChange?.(this.stats())
     this.draw()
+  }
+
+  syncControls() {
+    for (const [id, value] of [
+      ['h', this.wallHeight], ['t', this.wallThickness / this.ppm], ['d', this.doorWidth / this.ppm],
+    ]) {
+      const field = $('#pe-' + id)
+      if (Math.abs(Number(field.value) - value) > 1e-7) field.value = String(value)
+      $('#pe-' + id + 'v').textContent = value.toFixed(2)
+    }
+    $('#pe-snap').checked = this.snap
+    $$('[data-pe="undo"]').forEach((button) => { button.disabled = !this.history.length })
+    $$('[data-pe="redo"]').forEach((button) => { button.disabled = !this.history.future.length })
+    $('[data-pe="clear"]').disabled = !this.walls.length
+    $('[data-pe="remove-image"]').hidden = !this.image
+    $('#pe-scale').textContent = (this.calibrated ? '已标定' : '暂用比例') +
+      ' · ' + Number(this.ppm.toFixed(2)) + ' 像素/米'
   }
 
   setTool(t) {
@@ -399,6 +364,7 @@ export class PlanEditor {
   /* ───────── 图片 ───────── */
 
   async loadImageFile(file) {
+    const request = ++this.readId
     const url = URL.createObjectURL(file)
     try {
       const img = await new Promise((res, rej) => {
@@ -407,21 +373,30 @@ export class PlanEditor {
         i.onerror = () => rej(new Error('图片读取失败'))
         i.src = url
       })
+      if (request !== this.readId) return
+      this.push({ includeView: true })
+      this.cancelGesture()
       this.image = img
       // 初始按 1 像素 = 1 单位摆放
       this.imgScale = 1
       this.imgOffset = { x: 0, z: 0 }
       this.fitView()
       toast(`已载入平面图 ${img.width}×${img.height}`)
-      this.draw()
+      this._changed()
+    } catch (err) {
+      if (request === this.readId) toast(err.message || '图片读取失败')
     } finally {
       URL.revokeObjectURL(url)
     }
   }
 
   clearImage() {
+    if (!this.image) return
+    this.push({ includeView: true })
+    this.cancelGesture()
     this.image = null
-    this.draw()
+    this.fitView()
+    this._changed()
   }
 
   /* ───────── 绘制 ───────── */
@@ -474,7 +449,8 @@ export class PlanEditor {
 
     // 标定
     if (this.calib) {
-      const { a, b, meters } = this.calib
+      const { a, b } = this.calib
+      const meters = Number($('#pe-calb').value)
       ctx.strokeStyle = '#ffb648'
       ctx.lineWidth = 2
       ctx.setLineDash([5, 5])
@@ -484,7 +460,8 @@ export class PlanEditor {
         this._dot(ctx, b.x, b.z, '#ffb648')
         const px = Math.hypot(b.x - a.x, b.z - a.z)
         const [mx, my] = this.toScreen((a.x + b.x) / 2, (a.z + b.z) / 2)
-        this._label(ctx, mx, my - 18, `这段 ${meters} m → ${(px / meters).toFixed(1)} px/m`)
+        this._label(ctx, mx, my - 18, meters >= 0.1 && meters <= 100
+          ? `这段 ${meters} m → ${(px / meters).toFixed(1)} px/m` : '请填写实际距离')
       }
       ctx.setLineDash([])
     }
@@ -635,11 +612,12 @@ export class PlanEditor {
     const el = $('#pe-hud')
     if (!el) return
     const tips = {
-      wall: '拖动描一段墙 · 靠近已有端点会自动吸附 · 按住 Shift 平移画面',
+      wall: isTouch() ? '拖动描墙 · 在左上角菜单中可选择工具或生成 3D 空间'
+        : '拖动描一段墙 · 靠近已有端点会自动吸附 · 按住 Shift 平移画面',
       door: '在墙上点一下开一个门洞 · Ctrl+Z 撤销',
-      erase: '点墙上任意位置删除整段墙',
+      erase: '点击洞口可单独删除门窗，点击实墙可删除整段墙',
       pan: '拖动平移 · 滚轮缩放',
-      calibrate: '点两处已知距离，然后在右侧填入实际米数',
+      calibrate: '点两处已知距离的两端，再到比例标定中填入实际米数。点第三次可重选。',
     }
     el.textContent = tips[this.tool] || ''
   }
@@ -669,7 +647,9 @@ export class PlanEditor {
 
   loadWalls(wallsInPixels) {
     this.walls = wallsInPixels.map((w) => ({ ...w, openings: (w.openings || []).map((o) => ({ ...o })) }))
-    this.history = []
+    this.history.clear()
+    this.readId++
+    this.cancelGesture()
     this.fitView()
     this._changed()
   }
@@ -756,15 +736,19 @@ export class PlanEditor {
   }
 
   loadDemo() {
+    this.push({ includeView: true })
+    this.cancelGesture()
+    this.image = null
     this.ppm = DEFAULT_PPM
     this.calibrated = true
     this.wallThickness = 0.14 * DEFAULT_PPM
-    this.loadWalls(sampleAsPixels(DEFAULT_PPM))
-    this.setTool('pan')
-    this.view.k = 0.7
+    this.doorWidth = 0.9 * DEFAULT_PPM
+    this.wallHeight = 2.8
+    this.walls = sampleAsPixels(DEFAULT_PPM)
     this.fitView()
-    this.draw()
-    toast('已载入示例户型，直接点「生成 3D 空间」即可')
+    this.setTool('pan')
+    this._changed()
+    toast('已载入示例户型，可以生成 3D 空间。撤销可返回之前的户型。')
   }
 
   /** 把墙段渲染成一张平面图 PNG（没有原图时用） */

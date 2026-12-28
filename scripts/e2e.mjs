@@ -447,6 +447,54 @@ async function main() {
   check('迟到的旧下载不会覆盖新模型', race.active)
   check('Esc 取消尚未执行的样板间任务并恢复操作', race.escape)
 
+  console.log('\n── 4c. 编辑、标定和历史')
+  const planEdits = await evaluate(`(async () => {
+    const t = window.__tour, pe = t.plan
+    const el = (s) => document.querySelector(s)
+    const press = (action) => el('[data-pe="' + action + '"]').click()
+    const close = (x,y) => Math.abs(x-y)<1e-6
+    t.openPlanEditor()
+    pe.loadWalls([{ ax: 100, az: 100, bx: 500, bz: 100, t: 6.72, openings: [{ type:'door', c:200, w:50.4 }] }])
+    pe.calib = { a: { x:100, z:100 }, b: { x:500, z:100 } }
+    el('#pe-calb').value = '4'
+    press('calib-apply')
+    const width = pe.stats().w === 4 && pe.walls[0].ax === 100 && pe.walls[0].bx === 500
+      && close(pe.toWalls()[0].openings[0].w, 0.9) && pe.toWalls()[0].openings[0].c === 2
+    press('undo')
+    const previous = pe.ppm === 56 && !pe.calibrated && pe.walls[0].t === 6.72
+    press('redo')
+    const next = pe.ppm === 100 && pe.calibrated && close(pe.walls[0].t,12)
+    const slider = el('#pe-t')
+    for(const v of ['0.18','0.22','0.26']) {
+      slider.value = v
+      slider.dispatchEvent(new Event('input'))
+    }
+    slider.dispatchEvent(new Event('change'))
+    const changed = close(pe.walls[0].t,26)
+    press('undo')
+    const single = changed && close(pe.walls[0].t,12) && slider.value === '0.12'
+    const c = document.createElement('canvas')
+    c.width = 600
+    c.height = 420
+    const blob = await new Promise(resolve=>c.toBlob(resolve))
+    await pe.loadImageFile(blob)
+    const old = pe.image
+    press('gen-demo')
+    const loaded = old && !pe.image && pe.walls.length > 1 && el('#pe-tv').textContent === '0.14'
+    press('undo')
+    const returned = pe.image === old && pe.ppm === 100 && pe.walls.length === 1
+    press('clear')
+    const branched = el('[data-pe="redo"]').disabled && pe.walls.length === 0
+    press('undo')
+    t.closePlanEditor()
+    return { width, previous, next, single, loaded, returned, branched }
+  })()`)
+  check('标定保持底图坐标和门宽，修改实际尺寸', planEdits.width)
+  check('撤销和重做同时还原比例尺与墙厚', planEdits.previous && planEdits.next)
+  check('一次调节墙厚只占一条历史', planEdits.single)
+  check('换成示例并撤销可回到原底图和描线', planEdits.loaded && planEdits.returned)
+  check('撤销后新编辑清除重做记录', planEdits.branched)
+
   /* ───────────── 5. 户型图生成 ───────────── */
   console.log('\n── 5. 户型图 → 3D')
   await evaluate(`(() => {
