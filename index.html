@@ -190,7 +190,7 @@
 <div id="plan-editor" class="sheet" hidden>
   <div class="pe-wrap">
 
-    <aside class="pe-side">
+    <aside class="pe-side" id="plan-controls" aria-label="户型和工具">
       <h2>户型图建房</h2>
 
       <div class="pe-group pe-files">
@@ -265,9 +265,17 @@
     </aside>
 
     <div class="pe-canvas">
-      <canvas id="plan-canvas"></canvas>
+      <canvas id="plan-canvas" tabindex="0" aria-label="描绘户型" aria-describedby="pe-hud"></canvas>
+      <button class="pe-toggle" data-pe="side-toggle" aria-controls="plan-controls" aria-expanded="false" aria-label="打开户型工具">☰</button>
+      <div class="pe-quick" role="group" aria-label="画布操作">
+        <button data-pe="quick-undo" aria-label="撤销上一步" title="撤销" disabled>↶</button>
+        <button data-pe="quick-redo" aria-label="重做上一步" title="重做" disabled>↷</button>
+        <button data-pe="quick-fit" class="pe-center" aria-label="适配整个户型">适配</button>
+        <button data-pe="zoom-out" aria-label="缩小视图" title="缩小">−</button>
+        <button data-pe="zoom-in" aria-label="放大视图" title="放大">+</button>
+      </div>
       <div class="pe-hud" id="pe-hud"></div>
-      <button class="pe-toggle" data-pe="side-toggle" title="显示 / 隐藏侧栏">☰</button>
+      <button class="pe-shade" type="button" data-pe="side-close" aria-label="收起工具，回到画布" tabindex="-1"></button>
     </div>
 
   </div>

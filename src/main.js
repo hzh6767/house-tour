@@ -122,6 +122,10 @@ class App {
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
     this.minimap?.resize()
+    if (this.plan && !$('#plan-editor').hidden) {
+      if (window.innerWidth > 760 && $('.pe-side.open')) this.plan.setDrawer(false)
+      this.plan.draw()
+    }
   }
 
   /* ══════════════ 主循环 ══════════════ */
@@ -1056,7 +1060,8 @@ class App {
   openPlanEditor() {
     this.player.exitLock()
     this.player.enabled = false
-    $('#plan-editor').hidden = false
+    for (const sheet of $$('.sheet')) sheet.hidden = sheet.id !== 'plan-editor'
+    this.plan.setDrawer(false)
     this.plan.resize()
     this.plan.fitView()
     this.plan.setTool(this.plan.tool)
@@ -1074,8 +1079,10 @@ class App {
           else if (a === 'gen-demo') pe.loadDemo()
           else if (a === 'save-plan') pe.saveProject()
           else if (a === 'open-plan') $('#pe-project-file').click()
-          else if (a === 'undo') pe.undo()
-          else if (a === 'redo') pe.redo()
+          else if (a === 'undo' || a === 'quick-undo') pe.undo()
+          else if (a === 'redo' || a === 'quick-redo') pe.redo()
+          else if (a === 'zoom-in') pe.zoom(1.3)
+          else if (a === 'zoom-out') pe.zoom(1 / 1.3)
           else if (a === 'remove-image') pe.clearImage()
           else if (a === 'clear') {
             pe.push()
@@ -1083,17 +1090,24 @@ class App {
             pe.walls = []
             pe._changed()
           } else if (a === 'calib-apply') this.applyCalibration()
-          else if (a === 'side-toggle') $('.pe-side')?.classList.toggle('open')
+          else if (a === 'side-toggle' || a === 'side-close') {
+            const open = a === 'side-toggle' && !$('.pe-side.open')
+            pe.setDrawer(open, open ? b : pe.canvas)
+          }
           else if (a === 'close') this.closePlanEditor()
           else if (a === 'build') this.buildFromPlanEditor()
-          else if (a === 'fit') {
+          else if (a === 'fit' || a === 'quick-fit') {
             pe.fitView()
             pe.draw()
           }
         })
       )
 
-      $$('.tool').forEach((b) => b.addEventListener('click', () => pe.setTool(b.dataset.tool)))
+      $$('[data-tool]').forEach((b) => b.addEventListener('click', () => {
+        pe.setTool(b.dataset.tool)
+        pe.setDrawer(false, pe.canvas)
+        if (b.dataset.tool === 'calibrate') toast('在图上点已知距离的两端，填入实际米数后点「应用」')
+      }))
       $('#pe-project-file').addEventListener('change', (e) => {
         const file = e.target.files?.[0]
         e.target.value = ''
@@ -1136,14 +1150,6 @@ class App {
           pe.makeFloor = e.target.checked
         })
       }
-
-      // 侧栏里额外标定工具按钮（和画布上的「标定」是同一个工具）
-      $$('[data-tool="calibrate"]').forEach((b) =>
-        b.addEventListener('click', () => {
-          pe.setTool('calibrate')
-          toast('在图上点两处已知距离的两端，再填实际米数并点「应用」')
-        })
-      )
 
       // 点门洞工具时，先让用户在墙上点一下
       pe.canvas.addEventListener('click', (e) => {
@@ -1193,6 +1199,7 @@ class App {
     Object.assign(pe, updated)
     pe.calib = null
     pe.setTool('wall')
+    pe.setDrawer(false, pe.canvas)
     pe._changed()
     toast(`比例尺已设定：1 米 ≈ ${pe.ppm.toFixed(1)} 像素（图上 ${px.toFixed(0)}px = ${meters} 米）`)
   }

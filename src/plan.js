@@ -93,10 +93,53 @@ export class PlanEditor {
     }
   }
 
+  zoom(factor, sx, sy) {
+    const r = this.canvas.getBoundingClientRect()
+    sx ??= r.width / 2
+    sy ??= r.height / 2
+    const before = this.toWorld(sx, sy)
+    this.view.k = clamp(this.view.k * factor, 0.04, 12)
+    const after = this.toWorld(sx, sy)
+    this.view.x += before.x - after.x
+    this.view.z += before.z - after.z
+    this.draw()
+  }
+
+  setDrawer(open, focus = null) {
+    const narrow = matchMedia('(max-width: 760px)').matches
+    const expanded = narrow && open
+    const toggle = $('.pe-toggle')
+    $('.pe-side').classList.toggle('open', expanded)
+    toggle.setAttribute('aria-expanded', String(expanded))
+    toggle.setAttribute('aria-label', expanded ? '收起户型工具' : '打开户型工具')
+    toggle.textContent = expanded ? '✕' : '☰'
+    this.canvas.tabIndex = expanded ? -1 : 0
+    if (narrow && focus) focus.focus({ preventScroll: true })
+  }
+
   /* ───────── 交互 ───────── */
 
   _bind() {
     const c = this.canvas
+
+    // 刚结束快速描线时，浏览器可能认为下一次轻触是停止惯性滚动，
+    // 只发送触屏事件而省略 click。只为固定的画布快捷键处理完整轻触。
+    for (const button of $$('.pe-quick button, .pe-toggle')) {
+      let tap = null
+      button.addEventListener('touchstart', (event) => {
+        tap = event.touches.length === 1 ? event.touches[0] : null
+      }, { passive: true })
+      button.addEventListener('touchcancel', () => { tap = null })
+      button.addEventListener('touchend', (event) => {
+        const from = tap
+        tap = null
+        const to = event.changedTouches[0]
+        if (!from || !to || !event.cancelable || event.touches.length || button.disabled ||
+            from.identifier !== to.identifier || Math.hypot(to.clientX - from.clientX, to.clientY - from.clientY) > 10) return
+        event.preventDefault()
+        button.click()
+      }, { passive: false })
+    }
 
     c.addEventListener('pointerdown', (e) => {
       if (e.isPrimary === false || (e.button !== 0 && e.button !== 1)) return
@@ -201,23 +244,30 @@ export class PlanEditor {
       this.draw()
     }
     c.addEventListener('pointerup', end)
+    // Wait for the synthesized click before showing controls over the canvas.
+    // Otherwise a tap on the second endpoint can activate a newly visible tool.
+    c.addEventListener('click', () => {
+      if (this.tool !== 'calibrate' || !this.calib?.b ||
+          !matchMedia('(max-width: 760px)').matches) return
+      const input = $('#pe-calb')
+      this.setDrawer(true, input)
+      input.scrollIntoView({ block: 'center' })
+    })
     c.addEventListener('pointercancel', end)
 
     c.addEventListener('wheel', (e) => {
       e.preventDefault()
       const r = c.getBoundingClientRect()
-      const before = this.toWorld(e.clientX - r.left, e.clientY - r.top)
-      const k = clamp(this.view.k * (e.deltaY < 0 ? 1.12 : 1 / 1.12), 0.04, 12)
-      this.view.k = k
-      const after = this.toWorld(e.clientX - r.left, e.clientY - r.top)
-      this.view.x += before.x - after.x
-      this.view.z += before.z - after.z
-      this.draw()
+      this.zoom(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - r.left, e.clientY - r.top)
     }, { passive: false })
 
     window.addEventListener('keydown', (e) => {
       if ($('#plan-editor').hidden) return
       const t = e.target
+      if (e.key === 'Escape' && $('.pe-side.open')) {
+        this.setDrawer(false, this.canvas)
+        return
+      }
       if (t?.matches?.('textarea, [contenteditable], input:not([type="range"]):not([type="checkbox"])')) return
       if (e.key === 'Escape') {
         this.cancelGesture()
@@ -353,8 +403,8 @@ export class PlanEditor {
       $('#pe-' + id + 'v').textContent = value.toFixed(2)
     }
     $('#pe-snap').checked = this.snap
-    $$('[data-pe="undo"]').forEach((button) => { button.disabled = !this.history.length })
-    $$('[data-pe="redo"]').forEach((button) => { button.disabled = !this.history.future.length })
+    $$('[data-pe="undo"], [data-pe="quick-undo"]').forEach((button) => { button.disabled = !this.history.length })
+    $$('[data-pe="redo"], [data-pe="quick-redo"]').forEach((button) => { button.disabled = !this.history.future.length })
     $('[data-pe="clear"]').disabled = !this.walls.length
     $('[data-pe="remove-image"]').hidden = !this.image
     if (this.imageForExport !== this.image) {
@@ -370,7 +420,10 @@ export class PlanEditor {
   setTool(t) {
     this.tool = t
     if (t !== 'calibrate') this.calib = null
-    $$('.tool').forEach((b) => b.classList.toggle('on', b.dataset.tool === t))
+    $$('[data-tool]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.tool === t)
+      b.setAttribute('aria-pressed', String(b.dataset.tool === t))
+    })
     this.canvas.style.cursor = t === 'pan' ? 'grab' : t === 'erase' ? 'not-allowed' : 'crosshair'
     this.updateHud()
     this.draw()

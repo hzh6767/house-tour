@@ -196,8 +196,9 @@ label.tg.block{display:flex}
 /* ══════════════════ 户型图编辑器 ══════════════════ */
 #plan-editor{background:#070909f7;align-items:stretch;padding:0;overflow:hidden}
 .pe-wrap{display:flex;width:100%;height:100%;min-height:0}
-.pe-side{width:340px;flex:none;padding:20px;overflow-y:auto;background:#0c1118;
+.pe-side{width:340px;overscroll-behavior:contain;flex:none;padding:20px;overflow-y:auto;background:#0c1118;
   border-right:1px solid #ffffff12;display:flex;flex-direction:column;gap:18px}
+.pe-side > *{flex:none}
 .pe-side h2{margin:0;font-size:17px;font-weight:600;letter-spacing:.04em}
 .pe-steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
 .pe-steps li{display:flex;align-items:center;gap:10px;font-size:12.5px;color:#8b98aa}
@@ -238,9 +239,15 @@ button.tool.on kbd{opacity:.9;color:#fff}
   background-image:linear-gradient(#ffffff07 1px,transparent 1px),linear-gradient(90deg,#ffffff07 1px,transparent 1px);
   background-size:24px 24px}
 #plan-canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
-.pe-hud{position:absolute;left:14px;bottom:14px;right:60px;padding:7px 13px;border-radius:9px;
+.pe-quick{display:flex;gap:2px;position:absolute;top:max(10px,env(safe-area-inset-top));right:10px;padding:3px;
+  border-radius:13px;background:#121b29f5;border:1px solid #ffffff24;box-shadow:0 3px 20px #0004}
+.pe-quick button{border-radius:9px;font-size:21px;width:42px;height:42px;line-height:1;color:#deebfe;touch-action:manipulation}
+.pe-quick button:not(:disabled):hover,.pe-toggle:hover{background:#28405d}
+.pe-quick .pe-center{font-size:13px;font-weight:600;color:#bed6fc}
+.pe-shade{display:none}
+.pe-hud{position:absolute;left:14px;bottom:max(14px,env(safe-area-inset-bottom));right:14px;padding:7px 13px;border-radius:9px;
   background:#000000a8;border:1px solid #ffffff1a;font-size:11.5px;color:#93a1b3;pointer-events:none}
-.pe-toggle{display:none;position:absolute;top:12px;left:12px;width:40px;height:40px;border-radius:11px;
+.pe-toggle{display:none;position:absolute;top:max(12px,env(safe-area-inset-top));left:10px;width:44px;height:44px;border-radius:11px;
   background:#111820e6;border:1px solid #ffffff20;font-size:17px;z-index:4}
 
 /* ══════════════════ toast ══════════════════ */
@@ -265,10 +272,18 @@ button.tool.on kbd{opacity:.9;color:#fff}
   #touch-actions{bottom:170px}
 
   /* 侧栏改成抽屉 */
-  .pe-side{position:absolute;left:0;top:0;bottom:0;width:min(86vw,330px);z-index:3;
-    transform:translateX(-100%);transition:transform .25s;box-shadow:14px 0 44px #000c}
-  .pe-side.open{transform:none}
+  .pe-side{position:absolute;left:0;top:0;bottom:0;width:min(330px,calc(100% - 60px));z-index:3;
+    padding: max(18px,env(safe-area-inset-top)) 14px max(18px,env(safe-area-inset-bottom));gap:15px;
+    visibility:hidden;transform:translateX(-100%);transition:transform .2s,visibility 0s linear .2s;box-shadow:14px 0 44px #000c}
+  .pe-side.open{visibility:visible;transform:none;transition-delay:0s}
+  .pe-side .btn,.pe-side .tool{min-height:42px}
+  .pe-side .tool kbd{display:none}
+  .pe-side input[type=range]{margin:8px 0}
+  .pe-side .pe-calib input{font-size:16px}
   .pe-toggle{display:grid;place-items:center}
+  .pe-side.open + .pe-canvas .pe-toggle{left:auto;right:8px}
+  .pe-side.open + .pe-canvas .pe-quick{display:none}
+  .pe-side.open + .pe-canvas .pe-shade{display:block;position:absolute;inset:0;background:#040810a6;z-index:2}
 }
 @media (max-width:420px){
   .choices{grid-template-columns:1fr}
