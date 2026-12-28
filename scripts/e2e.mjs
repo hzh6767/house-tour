@@ -329,6 +329,17 @@ async function main() {
   check('玩家站在地板上', g.pos[1] > 0.05 && g.pos[1] < 0.2, `y=${g.pos[1].toFixed(3)} (地板顶面在 0.1)`)
   check('玩家在房间内部', Math.abs(g.pos[0]) < 3 && Math.abs(g.pos[2]) < 2, `(${g.pos[0].toFixed(2)}, ${g.pos[2].toFixed(2)})`)
   check('导入模型自动烘出小地图', g.minimap && g.footprint)
+  const cachedMap = await evaluate(`(() => {
+    const t=window.__tour, map=t.minimap, plan=map.plan
+    map.draw(t.player.position,0)
+    const base=map._layer
+    map.draw(t.player.position,1)
+    const reused=!!base && map._layer===base
+    map.setPlan(plan)
+    map.draw(t.player.position,0)
+    return reused && !!map._layer && map._layer!==base
+  })()`)
+  check('同一小地图复用墙体图层，换模型时重建', cachedMap)
 
   // 走向东墙门洞：门洞在原始 z=2000mm → 居中后 z=0，x=+3 处
   const g2 = await evaluate(`(() => {
@@ -577,8 +588,9 @@ async function main() {
       t.showSheet('#menu')
       await t.share()
       const field = document.getElementById('share-url')
-      const plan = new URL(field.value).searchParams.get('p')
-      return !document.getElementById('manual-share').hidden && plan === t.plan.toShareString()
+      const url = new URL(field.value)
+      const plan = new URLSearchParams(url.hash.slice(1)).get('p')
+      return !url.search && !document.getElementById('manual-share').hidden && plan === t.plan.toShareString()
         && field.selectionEnd === field.value.length && field.selectionStart === 0
     } finally {
       if (clip) Object.defineProperty(navigator, 'clipboard', clip)
@@ -595,18 +607,45 @@ async function main() {
     let link
     try {
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: s => { link = s } } })
+      const originalScene = t.current
+      t.act('edit-plan')
       t.plan.walls = Array.from({ length: 130 }, (_, i) => ({
         ax: 0, az: 10 * i, bx: 280, bz: 10 * i, t: 7, openings: []
       }))
+      t.closePlanEditor()
+      await t.share()
+      const oldPlan = new URLSearchParams(new URL(link).hash.slice(1)).get('p')
+      const stable = oldPlan === originalScene.planShare && oldPlan !== t.plan.toShareString()
+      t.act('edit-plan')
+      t.buildFromPlanEditor()
+      const deadline=performance.now()+30000
+      while(t.current===originalScene && performance.now()<deadline)await new Promise(r=>requestAnimationFrame(r))
       await t.share()
       const url = new URL(link)
-      return !url.search && new URLSearchParams(url.hash.slice(1)).get('p') === t.plan.toShareString()
+      return {stable, large: t.current!==originalScene && !url.search && url.hash.length>6000 &&
+        new URLSearchParams(url.hash.slice(1)).get('p') === t.plan.toShareString()}
     } finally {
       if (original) Object.defineProperty(navigator, 'clipboard', original)
       else delete navigator.clipboard
     }
   })()`)
-  check('较长的户型分享串完整保存在 URL 片段中', largePlan)
+  check('编辑但尚未重新生成的草稿不改变已展示的分享链接', largePlan.stable)
+  check('较长的户型分享串完整保存在 URL 片段中', largePlan.large)
+  const pref = await evaluate(`(() => {
+    const t=window.__tour
+    const field=document.getElementById('s-q')
+    const choose=n=>{field.value=String(n);field.dispatchEvent(new Event('input'))}
+    choose(2)
+    document.getElementById('s-shadow').click()
+    choose(3)
+    const saved=!t.autoQuality && t.quality===3 && !t.renderer.shadowMap.enabled && !t.env.sun.castShadow
+    choose(0)
+    t.setQuality(1)
+    const auto=t.autoQuality && field.value==='0' && t.settings.quality===0
+    return {saved,auto}
+  })()`)
+  check('切换到精细画质保留已关闭的阴影',pref.saved)
+  check('帧率降档不会把自动模式改成手动',pref.auto)
   const ground = await evaluate(`(() => {
     const t = window.__tour
     const old = t.env.ground
@@ -615,6 +654,9 @@ async function main() {
     return !old.parent && t.sceneRoot.children.filter(item => item.name === 'outdoor-ground').length === 1
   })()`)
   check('不同半径的外景地面不会留在旧场景碰撞组里', ground)
+
+  await evaluate(`window.__tour.act('back')`)
+  await waitFor(`!window.__tour.current && !document.getElementById('start').hidden`, 10000, '回到启动页')
 
   /* ───────────── 7. 服务器接口 ───────────── */
   console.log('\n── 7. 服务器接口')

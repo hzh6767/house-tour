@@ -31,6 +31,7 @@ export class Minimap {
   setPlan(plan) {
     this.plan = plan
     this._view = null
+    this._layer = null
   }
 
   resize() {
@@ -188,6 +189,34 @@ export class Minimap {
     ctx.fillText('暂无平面数据', w / 2, h / 2 + 4)
   }
 
+  // 模型烘好的栅格在下一次 setPlan 前不会改变。把占用格投影到小地图
+  // 分辨率，合并到同一像素的细墙仍然可见。转头只需旋转这张小图。
+  _gridLayer(grid, width, height) {
+    const cols = Math.min(grid.w, Math.max(1, Math.ceil(width)))
+    const rows = Math.min(grid.h, Math.max(1, Math.ceil(height)))
+    if (this._layer?.width === cols && this._layer.height === rows) return this._layer
+    const canvas = document.createElement('canvas')
+    canvas.width = cols
+    canvas.height = rows
+    const ctx = canvas.getContext('2d')
+    const pixels = ctx.createImageData(cols, rows)
+    for (let z = 0; z < grid.h; z++) {
+      const row = Math.floor((z + 0.5) * rows / grid.h) * cols
+      const offset = z * grid.w
+      for (let x = 0; x < grid.w; x++) {
+        if (!grid.data[offset + x]) continue
+        const i = 4 * (row + Math.floor((x + 0.5) * cols / grid.w))
+        pixels.data[i] = 214
+        pixels.data[i + 1] = 228
+        pixels.data[i + 2] = 246
+        pixels.data[i + 3] = 209
+      }
+    }
+    ctx.putImageData(pixels, 0, 0)
+    this._layer = canvas
+    return canvas
+  }
+
   _drawWalls(ctx, rot) {
     const plan = this.plan
     const v = this._view
@@ -198,23 +227,20 @@ export class Minimap {
     ctx.lineCap = 'round'
 
     // 1) 栅格（导入的模型）
-    if (plan.wallGrid) {
+    if (plan.wallGrid?.data) {
       const g = plan.wallGrid
-      const cell = g.cell
-      const size = Math.max(1, cell * v.k)
-      const b = plan.bounds
-      ctx.fillStyle = 'rgba(214,228,246,0.82)'
-      // 只在有墙的格子上画方块
-      for (let gy = 0; gy < g.h; gy++) {
-        for (let gx = 0; gx < g.w; gx++) {
-          if (!g.data || !g.data[gy * g.w + gx]) continue
-          const wx = b.minX + (gx + 0.5) * cell
-          const wz = b.minZ + (gy + 0.5) * cell
-          const [sx, sy] = this.worldToScreen(wx, wz, rot)
-          if (sx < -size || sy < -size || sx > v.w + size || sy > v.h + size) continue
-          ctx.fillRect(sx - size / 2, sy - size / 2, size + 0.5, size + 0.5)
-        }
-      }
+      const width = g.w * g.cell * v.k
+      const height = g.h * g.cell * v.k
+      const layer = this._gridLayer(g, width, height)
+      ctx.save()
+      ctx.translate(v.w / 2, v.h / 2)
+      ctx.rotate(rot)
+      // 斜向旋转单像素细墙时，最近邻采样有可能完全跳过它。
+      ctx.imageSmoothingEnabled = rot !== 0 || width < layer.width || height < layer.height
+      ctx.drawImage(layer,
+        (plan.bounds.minX - v.cx) * v.k, (plan.bounds.minZ - v.cz) * v.k,
+        width, height)
+      ctx.restore()
     }
 
     // 2) 墙段（户型图）

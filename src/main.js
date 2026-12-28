@@ -132,8 +132,8 @@ class App {
     const now = performance.now()
     const dt = Math.min((now - this._last) / 1000, 0.1)
     this._last = now
-    // 启动页和户型编辑器不显示 3D 舞台，停止绘制，避免按空场景帧率自动调档。
-    if (!this.ready || !$('#plan-editor').hidden) return
+    // 加载、设置和编辑期间冻结背景，既给交互留出时间，也不按空场景帧率调档。
+    if (!this.ready || !this.player.enabled) return
 
     // 帧率统计
     if (dt > 0) {
@@ -242,7 +242,7 @@ class App {
   }
 
   /** 通用：把 root 装进场景并做碰撞、地图、出生点 */
-  finalizeScene({ root, kind, name, walls = null, spawn = null, loaded = null, footprint = null }) {
+  finalizeScene({ root, kind, name, walls = null, spawn = null, loaded = null, footprint = null, planShare = null }) {
     this.sceneRoot.add(root)
     root.updateMatrixWorld(true)
 
@@ -307,7 +307,8 @@ class App {
       $('#minimap-wrap').hidden = true
     }
 
-    this.current = { root, kind, name, walls, loaded }
+    this.current = { root, kind, name, walls, loaded, planShare }
+    $('[data-act="edit-plan"]').hidden = kind !== 'plan'
     this.updateUploadButton()
     this.ready = true
 
@@ -408,16 +409,19 @@ class App {
   }
 
   buildFromPlan(walls, opts = {}) {
+    const height = opts.height ?? this.plan.wallHeight
+    const thickness = opts.thickness || 0.12
+    // 将链接绑定到这次生成的 3D 场景，稍后编辑草稿不改变已展示的房子。
+    const planShare = opts.planShare ?? PlanEditor.shareMeters(walls, thickness, height)
     const job = this.showLoading('正在生成 3D 空间…')
     setTimeout(() => {
       if (!job.current()) return
       try {
-        const height = opts.height ?? this.plan.wallHeight
         const { root, slab } = buildHouse(walls, {
           height,
           floorKind: opts.floorKind || 'wood',
           cell: 0.08,
-          thickness: opts.thickness || 0.12,
+          thickness,
         })
 
         if (!slab.interiorTiles) {
@@ -446,7 +450,7 @@ class App {
           root,
           kind: 'plan',
           name: opts.name || '自建户型',
-          walls,
+          walls, planShare,
           spawn: slab.spawn || {
             x: (slab.bounds.minX + slab.bounds.maxX) / 2,
             z: (slab.bounds.minZ + slab.bounds.maxZ) / 2,
@@ -902,6 +906,9 @@ class App {
       case 'full':
         this.toggleFullscreen()
         break
+      case 'edit-plan':
+        if (this.current?.kind === 'plan') this.openPlanEditor()
+        break
       case 'share':
         this.share()
         break
@@ -953,10 +960,9 @@ class App {
     if (this.current?.kind === 'sample') {
       params.set('s', '1')
     } else if (this.current?.kind === 'plan') {
-      const s = this.plan.toShareString()
-      // 长户型数据放进 URL 片段，避免服务端请求行长度限制。
-      if (s.length >= 6000) separator = '#'
-      params.set('p', s)
+      // 户型只进入 URL 片段，浏览器向静态站点发请求时不发送这部分。
+      separator = '#'
+      params.set('p', scene.planShare)
     } else if (this.current?.loaded?.url) {
       params.set('m', this.current.loaded.url)
     } else {
@@ -1224,6 +1230,7 @@ class App {
     $('#plan-editor').hidden = true
     this.buildFromPlan(walls, {
       height: this.plan.wallHeight,
+      planShare: this.plan.toShareString(),
       thickness: this.plan.wallThickness / this.plan.ppm,
       name: this.plan.image ? '户型图 · ' + (this.plan.image.name || '自建') : '自建户型',
     })
@@ -1383,7 +1390,10 @@ class App {
         this.plan.calibrated = true
         this.plan.walls = data.walls
         const walls = this.plan.toWalls()
-        this.buildFromPlan(walls, { height: data.wallHeight, name: '分享的户型' })
+        if (!walls.length) throw new Error('没有可生成的墙段')
+        this.buildFromPlan(walls, {
+          height: data.wallHeight, name: '分享的户型', planShare: this.plan.toShareString(),
+        })
         return
       } catch (err) {
         toast('分享链接里的户型数据解析失败：' + (err?.message || err))

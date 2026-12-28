@@ -767,24 +767,25 @@ export class PlanEditor {
 
   /** 存成可分享的紧凑结构 */
   serialize() {
+    return PlanEditor.compact(this.walls, this.ppm, this.wallThickness, this.wallHeight)
+  }
+
+  static compact(walls, ppm, thickness, height) {
     return {
-      v: 1,
-      ppm: Math.round(this.ppm * 100) / 100,
-      t: Math.round(this.wallThickness * 100) / 100,
-      h: this.wallHeight,
-      walls: this.walls.map((w) => ({
-        a: [Math.round(w.ax), Math.round(w.az)],
-        b: [Math.round(w.bx), Math.round(w.bz)],
-        t: Math.round(w.t || this.wallThickness),
+      v: 1, ppm, t: thickness, h: height,
+      walls: walls.map((w) => ({
+        a: [w.ax, w.az],
+        b: [w.bx, w.bz],
+        t: w.t || thickness,
         o: (w.openings || []).map((o) => ({
-          y: o.type === 'window' ? 1 : 0,
-          c: Math.round(o.c),
-          w: Math.round(o.w),
-          s: o.sill,
-          h: o.head,
+          y: o.type === 'window' ? 1 : 0, c: o.c, w: o.w, s: o.sill, h: o.head,
         })),
       })),
     }
+  }
+
+  static shareMeters(walls, thickness, height) {
+    return b64encode(JSON.stringify(PlanEditor.compact(walls, 1, thickness, height)))
   }
 
   /**
@@ -806,7 +807,7 @@ export class PlanEditor {
     const MAX_OPENINGS = 64
 
     const ppm = num(o.ppm, 1, 5000) ?? DEFAULT_PPM
-    const wallThickness = num(o.t, 1, 200) ?? 0.12 * ppm
+    const wallThickness = num(o.t, 0.01 * ppm, 2 * ppm) ?? 0.12 * ppm
     const wallHeight = num(o.h, 1.5, 6) ?? 2.8
 
     const walls = []
@@ -819,13 +820,13 @@ export class PlanEditor {
       const bz = num(w.b[1], -COORD, COORD)
       if (ax === null || az === null || bx === null || bz === null) continue
       const len = Math.hypot(bx - ax, bz - az)
-      if (len < 1) continue
+      if (len < 0.01 * ppm) continue
 
       const openings = []
       for (const x of Array.isArray(w.o) ? w.o.slice(0, MAX_OPENINGS) : []) {
         if (!x) continue
         const c = num(x.c, 0, len)
-        const ow = num(x.w, 1, len)
+        const ow = num(x.w, 0.01 * ppm, len)
         if (c === null || ow === null) continue
         openings.push({
           type: x.y ? 'window' : 'door',
@@ -835,7 +836,7 @@ export class PlanEditor {
           head: num(x.h, 0.5, 6) ?? undefined,
         })
       }
-      walls.push({ ax, az, bx, bz, t: num(w.t, 1, 200) ?? wallThickness, openings })
+      walls.push({ ax, az, bx, bz, t: num(w.t, 0.01 * ppm, 2 * ppm) ?? wallThickness, openings })
     }
 
     return { ppm, wallThickness, wallHeight, walls }
