@@ -2,10 +2,11 @@
 // 数据模型（像素坐标）：
 //   walls: [{ ax, az, bx, bz, t, openings: [{ type, c, w, sill?, head? }] }]
 //   t / c / w 都是像素；生成时统一除以 ppm 变米。
-import { $, $$, toast, clamp, b64encode, b64decode, isTouch } from './util.js'
+import { $, $$, toast, clamp, b64encode, downloadBlob, isTouch } from './util.js'
 import { sampleAsPixels } from './sample.js'
 import { appendWall } from './plan-geometry.js'
 import { PlanHistory } from './plan-history.js'
+import { encodePlan, decodePlanFile } from './plan-file.js'
 
 const DEFAULT_PPM = 56 // 每米像素，用户标定后会改
 const MIN_WALL_PX = 12
@@ -28,10 +29,12 @@ export class PlanEditor {
     this.calib = null // { a:{x,z}, b:{x,z}, meters }
     this.image = null
     this.imgScale = 1
+    this.imgScaleY = 1
     this.imgOffset = { x: 0, z: 0 }
     this.view = { x: 0, z: 0, k: 1 } // 画布平移缩放（像素坐标系）
     this.history = new PlanHistory()
     this.readId = 0
+    this.imageForExport = null
     this.doorWidth = 0.9 * DEFAULT_PPM
     this.wallThickness = 0.12 * DEFAULT_PPM
     this.wallHeight = 2.8
@@ -51,7 +54,7 @@ export class PlanEditor {
     for (const w of this.walls) pts.push([w.ax, w.az], [w.bx, w.bz])
     if (this.image) {
       pts.push([this.imgOffset.x, this.imgOffset.z])
-      pts.push([this.imgOffset.x + this.image.width * this.imgScale, this.imgOffset.z + this.image.height * this.imgScale])
+      pts.push([this.imgOffset.x + this.image.width * this.imgScale, this.imgOffset.z + this.image.height * this.imgScaleY])
     }
     if (!pts.length) {
       this.view = { x: 0, z: 0, k: 1 }
@@ -227,6 +230,10 @@ export class PlanEditor {
           if (key === 'y' || e.shiftKey) this.redo()
           else this.undo()
         }
+        if (key === 's' && !e.shiftKey && !e.altKey) {
+          e.preventDefault()
+          this.saveProject()
+        }
         return
       }
       if (e.key === '1') this.setTool('wall')
@@ -312,6 +319,7 @@ export class PlanEditor {
   push(options) {
     this.readId++
     this.history.record(this, options)
+    $('#pe-file-status').textContent = ''
   }
 
   undo() { this.restore(false) }
@@ -324,6 +332,7 @@ export class PlanEditor {
       this.draw()
       return
     }
+    $('#pe-file-status').textContent = ''
     this._changed()
     toast(redo ? '已重做' : '已撤销')
   }
@@ -348,6 +357,12 @@ export class PlanEditor {
     $$('[data-pe="redo"]').forEach((button) => { button.disabled = !this.history.future.length })
     $('[data-pe="clear"]').disabled = !this.walls.length
     $('[data-pe="remove-image"]').hidden = !this.image
+    if (this.imageForExport !== this.image) {
+      this.imageForExport = this.image
+      $('#pe-include-image').checked = false
+    }
+    $('#pe-image-option').hidden = !this.image
+    $('[data-pe="save-plan"]').disabled = !this.image && !this.walls.length
     $('#pe-scale').textContent = (this.calibrated ? '已标定' : '暂用比例') +
       ' · ' + Number(this.ppm.toFixed(2)) + ' 像素/米'
   }
@@ -359,6 +374,49 @@ export class PlanEditor {
     this.canvas.style.cursor = t === 'pan' ? 'grab' : t === 'erase' ? 'not-allowed' : 'crosshair'
     this.updateHud()
     this.draw()
+  }
+
+  /* ───────── 本机文件 ───────── */
+
+  fileMessage(text) {
+    $('#pe-file-status').textContent = text
+    toast(text)
+  }
+
+  saveProject() {
+    const include = !!this.image && $('#pe-include-image').checked
+    if (!this.walls.length && !include) {
+      this.fileMessage(this.image ? '只有底图时请勾选「附带底图」再保存' : '请先画墙或载入底图')
+      return
+    }
+    try {
+      const raw = encodePlan(this, include)
+      const date = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)
+      downloadBlob(new Blob([raw], { type: 'application/json' }), 'house-tour-' + date + '.json')
+      this.fileMessage('已请求下载户型文件' + (include ? '，含底图副本' : '，不含底图'))
+    } catch (error) {
+      this.fileMessage('保存失败 · ' + error.message)
+    }
+  }
+
+  async loadProject(file) {
+    const request = ++this.readId
+    try {
+      const data = await decodePlanFile(file)
+      if (request !== this.readId) return false
+      this.push({ includeView: true })
+      this.cancelGesture()
+      Object.assign(this, data)
+      this.fitView()
+      this.setTool('wall')
+      this._changed()
+      this.fileMessage('已打开 ' + this.walls.length + ' 段墙' +
+        (this.image ? '和底图' : '，文件不含底图') + '，可撤销')
+      return true
+    } catch (error) {
+      if (request === this.readId) this.fileMessage('打开失败 · ' + error.message)
+      return false
+    }
   }
 
   /* ───────── 图片 ───────── */
@@ -378,13 +436,13 @@ export class PlanEditor {
       this.cancelGesture()
       this.image = img
       // 初始按 1 像素 = 1 单位摆放
-      this.imgScale = 1
+      this.imgScale = this.imgScaleY = 1
       this.imgOffset = { x: 0, z: 0 }
       this.fitView()
-      toast(`已载入平面图 ${img.width}×${img.height}`)
+      this.fileMessage(`已载入平面图 ${img.width}×${img.height}`)
       this._changed()
     } catch (err) {
-      if (request === this.readId) toast(err.message || '图片读取失败')
+      if (request === this.readId) this.fileMessage(err.message || '图片读取失败')
     } finally {
       URL.revokeObjectURL(url)
     }
@@ -422,7 +480,7 @@ export class PlanEditor {
     if (this.image) {
       const [ix, iy] = this.toScreen(this.imgOffset.x, this.imgOffset.z)
       const iw = this.image.width * this.imgScale * this.view.k
-      const ih = this.image.height * this.imgScale * this.view.k
+      const ih = this.image.height * this.imgScaleY * this.view.k
       ctx.globalAlpha = 0.9
       ctx.drawImage(this.image, ix, iy, iw, ih)
       ctx.globalAlpha = 1

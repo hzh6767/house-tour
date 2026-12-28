@@ -5,10 +5,10 @@ const MAX_IMAGE_PIXELS = 16_000_000
 
 export function snapshot(plan, includeView = false) {
   const { walls, ppm, wallThickness, wallHeight, doorWidth, calibrated, snap,
-    imgScale, imgOffset, view, image } = plan
+    imgScale, imgScaleY, imgOffset, view, image } = plan
   const data = JSON.stringify({
     walls, ppm, wallThickness, wallHeight, doorWidth, calibrated, snap,
-    imgScale, imgOffset, ...(includeView ? { view } : {}),
+    imgScale, imgScaleY, imgOffset, ...(includeView ? { view } : {}),
   })
   return { data, includeView, image }
 }

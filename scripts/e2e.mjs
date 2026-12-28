@@ -479,6 +479,16 @@ async function main() {
     const blob = await new Promise(resolve=>c.toBlob(resolve))
     await pe.loadImageFile(blob)
     const old = pe.image
+    const { encodePlan, decodePlanFile } = await import('./src/plan-file.js')
+    const plain = encodePlan(pe)
+    const packed = encodePlan(pe, true)
+    const fromDisk = await decodePlanFile(new Blob([packed]))
+    const privateImage = !JSON.parse(plain).image && fromDisk.image.width === 600 &&
+      fromDisk.image.height === 420 && encodePlan(fromDisk) === plain
+    const broken = JSON.parse(packed)
+    broken.image.png = broken.image.png.slice(0, 60)
+    const badFile = !(await pe.loadProject(new Blob([JSON.stringify(broken)]))) && pe.image === old &&
+      pe.walls.length === 1 && pe.walls[0].ax === 100
     press('gen-demo')
     const loaded = old && !pe.image && pe.walls.length > 1 && el('#pe-tv').textContent === '0.14'
     press('undo')
@@ -487,13 +497,15 @@ async function main() {
     const branched = el('[data-pe="redo"]').disabled && pe.walls.length === 0
     press('undo')
     t.closePlanEditor()
-    return { width, previous, next, single, loaded, returned, branched }
+    return { width, previous, next, single, loaded, returned, branched, privateImage, badFile }
   })()`)
   check('标定保持底图坐标和门宽，修改实际尺寸', planEdits.width)
   check('撤销和重做同时还原比例尺与墙厚', planEdits.previous && planEdits.next)
   check('一次调节墙厚只占一条历史', planEdits.single)
   check('换成示例并撤销可回到原底图和描线', planEdits.loaded && planEdits.returned)
   check('撤销后新编辑清除重做记录', planEdits.branched)
+  check('户型文件默认省略底图，选择附带时可完整还原', planEdits.privateImage)
+  check('底图截断的文件不替换当前户型', planEdits.badFile)
 
   /* ───────────── 5. 户型图生成 ───────────── */
   console.log('\n── 5. 户型图 → 3D')

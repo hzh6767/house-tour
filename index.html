@@ -193,6 +193,17 @@
     <aside class="pe-side">
       <h2>户型图建房</h2>
 
+      <div class="pe-group pe-files">
+        <div class="pe-file-actions">
+          <button class="btn" data-pe="open-plan">打开户型</button>
+          <button class="btn" data-pe="save-plan" title="Ctrl / ⌘ + S">保存户型</button>
+        </div>
+        <input type="file" id="pe-project-file" accept=".json,application/json" hidden>
+        <label id="pe-image-option" hidden><input type="checkbox" id="pe-include-image"> 附带底图副本</label>
+        <small>JSON 文件仅保存在本机。刷新前请保存。</small>
+        <div id="pe-file-status" role="status"></div>
+      </div>
+
       <ol class="pe-steps">
         <li><b>1</b><span>载入平面图（没有图也能画）</span></li>
         <li><b>2</b><span>标定比例：点两处已知距离</span></li>
@@ -209,7 +220,7 @@
 
       <div class="pe-group">
         <div class="pe-lab">墙高 <em id="pe-hv">2.80</em> m</div>
-        <input type="range" id="pe-h" aria-label="墙高（米）" min="2" max="4" step="0.05" value="2.8">
+        <input type="range" id="pe-h" aria-label="墙高（米）" min="1.5" max="6" step="0.05" value="2.8">
         <div class="pe-lab">墙厚 <em id="pe-tv">0.12</em> m</div>
         <input type="range" id="pe-t" aria-label="墙厚（米）" min="0.06" max="0.5" step="0.01" value="0.12">
         <div class="pe-lab">默认门宽 <em id="pe-dv">0.90</em> m</div>

@@ -207,6 +207,12 @@ label.tg.block{display:flex}
 .pe-steps li.now b{background:#2f6df6;border-color:#6f9dff;color:#fff}
 .pe-steps li.now span{color:#cfe0ff}
 .pe-group{display:flex;flex-direction:column;gap:9px}
+.pe-file-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.pe-files small{color:#9baec5;font-size:12px}
+#pe-image-option{font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer}
+#pe-image-option input{accent-color:#448aff;width:17px;height:17px}
+#pe-file-status{color:#afccff;font-size:12px;overflow-wrap:anywhere}
+#pe-file-status:empty{display:none}
 .pe-lab,.pe-lab2{display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:#98a5b7}
 .pe-lab em{color:#6ea0ff;font-weight:600}
 .pe-lab2{color:#6b7a8d;letter-spacing:.06em;font-size:11.5px}

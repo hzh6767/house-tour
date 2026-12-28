@@ -1072,6 +1072,8 @@ class App {
           const a = b.dataset.pe
           if (a === 'pick-image') $('#plan-file').click()
           else if (a === 'gen-demo') pe.loadDemo()
+          else if (a === 'save-plan') pe.saveProject()
+          else if (a === 'open-plan') $('#pe-project-file').click()
           else if (a === 'undo') pe.undo()
           else if (a === 'redo') pe.redo()
           else if (a === 'remove-image') pe.clearImage()
@@ -1092,6 +1094,11 @@ class App {
       )
 
       $$('.tool').forEach((b) => b.addEventListener('click', () => pe.setTool(b.dataset.tool)))
+      $('#pe-project-file').addEventListener('change', (e) => {
+        const file = e.target.files?.[0]
+        e.target.value = ''
+        if (file) pe.loadProject(file)
+      })
       $('#plan-file').addEventListener('change', (e) => {
         const f = e.target.files?.[0]
         if (f) pe.loadImageFile(f)
@@ -1354,6 +1361,7 @@ class App {
         const data = PlanEditor.deserialize(b64decode(planStr))
         this.plan.ppm = data.ppm
         this.plan.wallThickness = data.wallThickness
+        this.plan.doorWidth = 0.9 * data.ppm
         this.plan.wallHeight = data.wallHeight
         this.plan.calibrated = true
         this.plan.walls = data.walls
